@@ -10,25 +10,84 @@ class LoginScreen extends StatefulWidget {
 }
 
 class _LoginScreenState extends State<LoginScreen> {
-  final _usernameController = TextEditingController(text: '@alice:matrix.org');
-  final _passwordController = TextEditingController(text: 'password123');
+  final _usernameController = TextEditingController();
+  final _passwordController = TextEditingController();
   final _homeserverController = TextEditingController(text: 'https://matrix.org');
+  final _deviceNameController = TextEditingController(text: 'Carpool Coordinator App');
+
+  bool _isCustomHomeserver = false;
+  bool _obscurePassword = true;
+  bool _showAdvanced = false;
   bool _isLoading = false;
 
-  void _handleLogin() async {
+  @override
+  void initState() {
+    super.initState();
+    _usernameController.addListener(_onUsernameChanged);
+  }
+
+  @override
+  void dispose() {
+    _usernameController.removeListener(_onUsernameChanged);
+    _usernameController.dispose();
+    _passwordController.dispose();
+    _homeserverController.dispose();
+    _deviceNameController.dispose();
+    super.dispose();
+  }
+
+  void _onUsernameChanged() {
+    final text = _usernameController.text.trim();
+    if (text.startsWith('@') && text.contains(':')) {
+      final parts = text.split(':');
+      if (parts.length >= 2 && parts[1].isNotEmpty) {
+        final domain = parts.sublist(1).join(':');
+        final currentClean = _homeserverController.text.replaceFirst(RegExp(r'^https?://'), '');
+        if (domain != currentClean) {
+          setState(() {
+            _homeserverController.text = 'https://$domain';
+            _isCustomHomeserver = (domain != 'matrix.org');
+          });
+        }
+      }
+    }
+  }
+
+  Future<void> _handleLogin() async {
+    final username = _usernameController.text.trim();
+    final password = _passwordController.text;
+    final homeserver = _isCustomHomeserver ? _homeserverController.text.trim() : 'https://matrix.org';
+
+    if (username.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Please enter your username or Matrix ID')),
+      );
+      return;
+    }
+    if (password.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Please enter your password')),
+      );
+      return;
+    }
+
     final matrixService = Provider.of<MatrixService>(context, listen: false);
     setState(() => _isLoading = true);
 
     try {
       await matrixService.login(
-        _usernameController.text,
-        _passwordController.text,
-        homeserverUrl: _homeserverController.text,
+        username,
+        password,
+        homeserverUrl: homeserver,
+        initialDeviceDisplayName: _deviceNameController.text.trim(),
       );
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Login failed: $e')),
+          SnackBar(
+            content: Text('Login failed: ${e.toString().replaceAll('Exception: ', '')}'),
+            backgroundColor: Colors.red.shade700,
+          ),
         );
       }
     } finally {
@@ -36,13 +95,13 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  void _handleSSOLogin() async {
+  Future<void> _handleSSOLogin() async {
     final matrixService = Provider.of<MatrixService>(context, listen: false);
-    final homeserverUrl = _homeserverController.text;
+    final homeserver = _isCustomHomeserver ? _homeserverController.text.trim() : 'https://matrix.org';
     setState(() => _isLoading = true);
 
     try {
-      final flowsData = await matrixService.getLoginFlows(homeserverUrl: homeserverUrl);
+      final flowsData = await matrixService.getLoginFlows(homeserverUrl: homeserver);
       final List<dynamic> flows = flowsData['flows'] ?? [];
 
       Map<String, dynamic>? ssoFlow;
@@ -70,20 +129,31 @@ class _LoginScreenState extends State<LoginScreen> {
           return StatefulBuilder(
             builder: (ctx, setDialogState) {
               final redirectUrl = matrixService.getSsoRedirectUrl(
-                homeserverUrl: homeserverUrl,
+                homeserverUrl: homeserver,
                 idpId: selectedIdpId,
               );
 
               return AlertDialog(
-                title: const Text('SSO / OIDC Authentication'),
+                title: Row(
+                  children: const [
+                    Icon(Icons.security, size: 22),
+                    SizedBox(width: 8),
+                    Text('SSO / Single Sign-On'),
+                  ],
+                ),
                 content: SingleChildScrollView(
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      const Text(
+                        'Authenticate via your identity provider, then provide the returned login token.',
+                        style: TextStyle(fontSize: 13),
+                      ),
+                      const SizedBox(height: 16),
                       if (identityProviders.isNotEmpty) ...[
-                        const Text('Choose Identity Provider:', style: TextStyle(fontWeight: FontWeight.bold)),
-                        const SizedBox(height: 8),
+                        const Text('Identity Provider:', style: TextStyle(fontWeight: FontWeight.bold)),
+                        const SizedBox(height: 6),
                         DropdownButtonFormField<String>(
                           value: selectedIdpId,
                           items: identityProviders.map<DropdownMenuItem<String>>((idp) {
@@ -104,21 +174,28 @@ class _LoginScreenState extends State<LoginScreen> {
                         ),
                         const SizedBox(height: 16),
                       ],
-                      const Text('1. Open SSO Redirect URL:'),
+                      const Text('1. Open authentication portal:'),
                       const SizedBox(height: 4),
-                      SelectableText(
-                        redirectUrl,
-                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.blue),
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: Theme.of(context).colorScheme.surfaceVariant.withOpacity(0.4),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: SelectableText(
+                          redirectUrl,
+                          style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.primary),
+                        ),
                       ),
                       const SizedBox(height: 16),
-                      const Text('2. After authenticating, enter your SSO Token:'),
-                      const SizedBox(height: 8),
+                      const Text('2. Paste your Login Token:'),
+                      const SizedBox(height: 6),
                       TextField(
                         controller: tokenController,
                         decoration: const InputDecoration(
-                          labelText: 'SSO Login Token',
+                          hintText: 'Enter login token',
                           border: OutlineInputBorder(),
-                          prefixIcon: Icon(Icons.key),
+                          prefixIcon: Icon(Icons.vpn_key),
                         ),
                       ),
                     ],
@@ -143,12 +220,16 @@ class _LoginScreenState extends State<LoginScreen> {
                       try {
                         await matrixService.loginWithToken(
                           token,
-                          homeserverUrl: homeserverUrl,
+                          homeserverUrl: homeserver,
+                          initialDeviceDisplayName: _deviceNameController.text.trim(),
                         );
                       } catch (e) {
                         if (mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('SSO Token Login failed: $e')),
+                            SnackBar(
+                              content: Text('SSO login failed: ${e.toString().replaceAll('Exception: ', '')}'),
+                              backgroundColor: Colors.red.shade700,
+                            ),
                           );
                         }
                       } finally {
@@ -176,95 +257,186 @@ class _LoginScreenState extends State<LoginScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final matrixService = Provider.of<MatrixService>(context);
 
     return Scaffold(
       backgroundColor: theme.colorScheme.surface,
       body: SafeArea(
         child: Center(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24.0),
-            child: Card(
-              child: Padding(
-                padding: const EdgeInsets.all(24.0),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text(
-                      'Carpool Coordinator',
-                      style: theme.textTheme.headlineMedium?.copyWith(
-                        fontWeight: FontWeight.bold,
+            padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 32.0),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: Card(
+                elevation: 2,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                child: Padding(
+                  padding: const EdgeInsets.all(28.0),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      // Header
+                      Icon(Icons.directions_car, size: 48, color: theme.colorScheme.primary),
+                      const SizedBox(height: 12),
+                      Text(
+                        'Carpool Coordinator',
+                        style: theme.textTheme.headlineSmall?.copyWith(
+                          fontWeight: FontWeight.bold,
+                        ),
+                        textAlign: TextAlign.center,
                       ),
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 8),
+                      const SizedBox(height: 6),
+                      Text(
+                        'Decentralized & Encrypted Group Commutes',
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 24),
 
-                    Text(
-                      'Decentralized & Encrypted Group Commutes',
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
+                      // Homeserver Selector
+                      Text('Homeserver', style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.bold)),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: ChoiceChip(
+                              label: const Center(child: Text('matrix.org')),
+                              selected: !_isCustomHomeserver,
+                              onSelected: (selected) {
+                                if (selected) {
+                                  setState(() {
+                                    _isCustomHomeserver = false;
+                                    _homeserverController.text = 'https://matrix.org';
+                                  });
+                                }
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: ChoiceChip(
+                              label: const Center(child: Text('Custom Server')),
+                              selected: _isCustomHomeserver,
+                              onSelected: (selected) {
+                                if (selected) {
+                                  setState(() => _isCustomHomeserver = true);
+                                }
+                              },
+                            ),
+                          ),
+                        ],
                       ),
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 24),
+                      if (_isCustomHomeserver) ...[
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _homeserverController,
+                          decoration: const InputDecoration(
+                            labelText: 'Homeserver URL',
+                            hintText: 'https://matrix.example.com',
+                            border: OutlineInputBorder(),
+                            prefixIcon: Icon(Icons.dns_outlined),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 16),
 
-                    TextField(
-                      controller: _homeserverController,
-                      decoration: const InputDecoration(
-                        labelText: 'Homeserver URL',
-                        border: OutlineInputBorder(),
-                        prefixIcon: Icon(Icons.dns),
+                      // Username or Matrix ID
+                      TextField(
+                        controller: _usernameController,
+                        decoration: const InputDecoration(
+                          labelText: 'Username or Matrix ID',
+                          hintText: '@username:matrix.org',
+                          border: OutlineInputBorder(),
+                          prefixIcon: Icon(Icons.person_outline),
+                        ),
+                        keyboardType: TextInputType.emailAddress,
                       ),
-                    ),
-                    const SizedBox(height: 16),
+                      const SizedBox(height: 16),
 
-                    TextField(
-                      controller: _usernameController,
-                      decoration: const InputDecoration(
-                        labelText: 'Username or Matrix ID',
-                        border: OutlineInputBorder(),
-                        prefixIcon: Icon(Icons.person),
+                      // Password with Show/Hide toggle
+                      TextField(
+                        controller: _passwordController,
+                        obscureText: _obscurePassword,
+                        decoration: InputDecoration(
+                          labelText: 'Password',
+                          border: const OutlineInputBorder(),
+                          prefixIcon: const Icon(Icons.lock_outline),
+                          suffixIcon: IconButton(
+                            icon: Icon(_obscurePassword ? Icons.visibility_off : Icons.visibility),
+                            onPressed: () => setState(() => _obscurePassword = !_obscurePassword),
+                          ),
+                        ),
+                        onSubmitted: (_) => _handleLogin(),
                       ),
-                    ),
-                    const SizedBox(height: 16),
+                      const SizedBox(height: 12),
 
-                    TextField(
-                      controller: _passwordController,
-                      obscureText: true,
-                      decoration: const InputDecoration(
-                        labelText: 'Password',
-                        border: OutlineInputBorder(),
-                        prefixIcon: Icon(Icons.lock),
+                      // Advanced Settings (Device Display Name)
+                      InkWell(
+                        onTap: () => setState(() => _showAdvanced = !_showAdvanced),
+                        child: Row(
+                          children: [
+                            Icon(
+                              _showAdvanced ? Icons.expand_less : Icons.expand_more,
+                              size: 18,
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              'Device session options',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 24),
+                      if (_showAdvanced) ...[
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: _deviceNameController,
+                          decoration: const InputDecoration(
+                            labelText: 'Device Display Name',
+                            border: OutlineInputBorder(),
+                            prefixIcon: Icon(Icons.devices),
+                            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 24),
 
-                    ElevatedButton.icon(
-                      onPressed: _isLoading ? null : _handleLogin,
-                      icon: _isLoading
-                          ? const SizedBox(
-                              width: 20,
-                              height: 20,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.login),
-                      label: const Text('Sign In with Matrix'),
-                      style: ElevatedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 14),
+                      // Submit Login Button
+                      ElevatedButton.icon(
+                        onPressed: _isLoading ? null : _handleLogin,
+                        icon: _isLoading
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.login),
+                        label: const Text('Sign In with Matrix'),
+                        style: ElevatedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 12),
+                      const SizedBox(height: 12),
 
-                    OutlinedButton.icon(
-                      onPressed: _isLoading ? null : _handleSSOLogin,
-                      icon: const Icon(Icons.security),
-                      label: const Text('Sign In with SSO / OIDC'),
-                      style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 14),
+                      // SSO Option
+                      OutlinedButton.icon(
+                        onPressed: _isLoading ? null : _handleSSOLogin,
+                        icon: const Icon(Icons.security, size: 18),
+                        label: const Text('Single Sign-On (SSO / OIDC)'),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
