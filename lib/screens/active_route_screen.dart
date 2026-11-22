@@ -15,10 +15,14 @@ class ActiveRouteScreen extends StatefulWidget {
   final String scheduleId;
   final int eventTimestamp;
 
+  /// Optional tile provider for widget tests; production uses the network.
+  final TileProvider? tileProvider;
+
   const ActiveRouteScreen({
     super.key,
     required this.scheduleId,
     required this.eventTimestamp,
+    this.tileProvider,
   });
 
   @override
@@ -524,6 +528,7 @@ class _ActiveRouteScreenState extends State<ActiveRouteScreen> {
               TileLayer(
                 urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
                 userAgentPackageName: 'org.carpool.coordinator',
+                tileProvider: widget.tileProvider,
                 errorTileCallback: (tile, error, stackTrace) {},
               ),
               PolylineLayer(polylines: [_buildRoutePolyline()]),

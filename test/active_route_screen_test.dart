@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -57,6 +60,18 @@ class _FakeMatrixService extends MatrixService {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Avoids real network tile requests in widget tests.
+class _TransparentTileProvider extends TileProvider {
+  static final _pixel = base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk'
+    '+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  );
+
+  @override
+  ImageProvider getImage(TileCoordinates coordinates, TileLayer options) =>
+      MemoryImage(_pixel);
+}
 
 Future<DatabaseService> _buildDb({
   bool includeRiders = true,
@@ -140,6 +155,9 @@ Future<DatabaseService> _buildDb({
     ));
   }
 
+  addTearDown(() async {
+    await db.db.close();
+  });
   return db;
 }
 
@@ -153,6 +171,7 @@ Widget _buildTestApp(DatabaseService db, _FakeMatrixService matrix) {
       home: ActiveRouteScreen(
         scheduleId: 'sched_test',
         eventTimestamp: 1700000000000,
+        tileProvider: _TransparentTileProvider(),
       ),
     ),
   );
@@ -160,7 +179,7 @@ Widget _buildTestApp(DatabaseService db, _FakeMatrixService matrix) {
 
 Future<void> _pumpScreen(WidgetTester tester) async {
   await tester.pump();
-  for (int i = 0; i < 5; i++) {
+  for (int i = 0; i < 12; i++) {
     await tester.pump(const Duration(milliseconds: 100));
   }
 }
