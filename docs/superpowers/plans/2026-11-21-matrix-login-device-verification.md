@@ -204,9 +204,10 @@ Expected: FAIL because `matrix_ssss.dart` does not exist.
 
 Import `Base58Codec` with `package:base58check/base58.dart` and construct it with `Base58Codec('123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz')`. Its `decode` returns `List<int>`; wrap it in `Uint8List.fromList`. Run PBKDF2 in `Isolate.run` (or Flutter `compute`) because real accounts use ~500,000 iterations and the derivation can take seconds. Use `cryptography`:
 - `Hkdf(hmac: Hmac.sha256(), outputLength: 64).deriveKey(secretKey: SecretKey(key), nonce: List.filled(8, 0), info: utf8.encode(name))`
-- `AesCtr.with256bits(macAlgorithm: MacAlgorithm.empty)` with `nonce: iv`
+- `DartAesCtr.with256bits(macAlgorithm: MacAlgorithm.empty, counterBits: 128)` with `nonce: iv` (import `package:cryptography/dart.dart`; the factory default only increments 64 counter bits, while Matrix/OpenSSL use the full 128-bit counter)
 - `Hmac.sha256().calculateMac(ciphertext, secretKey: SecretKey(hmacKey))`
 - `Pbkdf2(macAlgorithm: Hmac.sha512(), iterations: info.iterations, bits: info.bits)`
+- Compare MACs in constant time (XOR all bytes), not with `==`.
 
 Decode base64 with padding tolerance (`base64.decode(value + '=' * ((4 - value.length % 4) % 4))`). Compare MACs with padding stripped. Throw `FormatException` for invalid key format, bad MAC, or unknown algorithm.
 
