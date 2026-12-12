@@ -9,7 +9,6 @@ import 'package:carpool_coordinator/services/database_service.dart';
 import 'package:carpool_coordinator/services/matrix_service.dart';
 import 'dart:typed_data';
 import 'package:carpool_coordinator/services/matrix_ssss.dart';
-import 'package:carpool_coordinator/services/matrix_device_keys.dart';
 
 import 'support/in_memory_device_key_store.dart';
 
@@ -487,6 +486,53 @@ void main() {
 
         final wrongKey = MatrixRecoveryKey.encode(Uint8List(32));
         await expectLater(service.verifyCurrentDeviceWithSecurityKey(wrongKey), throwsFormatException);
+        expect(service.isCurrentDeviceVerified, isFalse);
+        expect(signatureUploads, isEmpty);
+      });
+
+      test('rejects a passphrase when key has no passphrase configured', () async {
+        final clientWithoutPassphrase = MockClient((request) async {
+          final path = request.url.path;
+          if (path.endsWith('/login')) {
+            return http.Response(
+              '{"access_token":"token","user_id":"@alice:example.org","device_id":"DEV123"}',
+              200,
+            );
+          }
+          if (path.endsWith('/account_data/m.secret_storage.default_key')) {
+            return http.Response('{"key":"key1"}', 200);
+          }
+          if (path.endsWith('/account_data/m.secret_storage.key.key1')) {
+            return http.Response('''{
+              "iv": "AQEBAQEBAQEBAQEBAQEBAQ==",
+              "mac": "VOscaA2zs/HuoL+FokaSm360LxPQz2XY6IAl/9v2eNI=",
+              "algorithm": "m.secret_storage.v1.aes-hmac-sha2"
+            }''', 200);
+          }
+          if (path.endsWith('/keys/signatures/upload')) {
+            signatureUploads.add(request);
+            return http.Response('{"failures":{}}', 200);
+          }
+          return http.Response('{}', 200);
+        });
+
+        final service = MatrixService(
+          dbService: dbService,
+          client: clientWithoutPassphrase,
+          deviceKeyStore: InMemoryDeviceKeyStore(),
+        );
+        await service.login('@alice:example.org', 'password', homeserverUrl: 'https://example.org');
+
+        await expectLater(
+          () => service.verifyCurrentDeviceWithSecurityKey('mypassphrase'),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('This key does not use a passphrase'),
+            ),
+          ),
+        );
         expect(service.isCurrentDeviceVerified, isFalse);
         expect(signatureUploads, isEmpty);
       });

@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:cryptography/cryptography.dart';
-import 'dart:typed_data';
 import 'matrix_ssss.dart';
 
 import 'package:shared_preferences/shared_preferences.dart';
@@ -405,13 +404,13 @@ class MatrixService extends ChangeNotifier {
     
     final defRes = await _client.get(defUri, headers: {'Authorization': 'Bearer $_accessToken'});
     if (defRes.statusCode != 200) {
-      throw MatrixSsssNotConfiguredException('No default secret storage key configured');
+      throw const MatrixSsssNotConfiguredException('No default secret storage key configured');
     }
     
     final defData = jsonDecode(defRes.body);
     final keyId = defData['key'] as String?;
     if (keyId == null) {
-      throw MatrixSsssNotConfiguredException('Default key ID missing');
+      throw const MatrixSsssNotConfiguredException('Default key ID missing');
     }
 
     final keyUri = Uri.parse('$_homeserver/_matrix/client/v3/user/$encodedUser/account_data/m.secret_storage.key.$keyId');
@@ -457,33 +456,48 @@ class MatrixService extends ChangeNotifier {
 
     final description = await fetchSecretStorageKey();
     
-    Uint8List keyBytes;
+    final Uint8List keyBytes;
     final isRecoveryKey = MatrixRecoveryKey.looksLike(cleaned);
-    
-    try {
-      if (isRecoveryKey) {
-        keyBytes = MatrixRecoveryKey.decode(cleaned);
-        if (!await MatrixSecretStorage.checkKey(keyBytes, description)) {
-          throw const FormatException('Wrong security key');
+
+    if (isRecoveryKey) {
+      Uint8List? resolved;
+      try {
+        final decoded = MatrixRecoveryKey.decode(cleaned);
+        if (await MatrixSecretStorage.checkKey(decoded, description)) {
+          resolved = decoded;
         }
-      } else {
-        if (description.passphrase == null) {
-          throw const FormatException('This key does not use a passphrase');
-        }
-        keyBytes = await MatrixSecretStorage.deriveKeyFromPassphrase(cleaned, description.passphrase!);
-        if (!await MatrixSecretStorage.checkKey(keyBytes, description)) {
-          throw const FormatException('Wrong passphrase');
-        }
+      } catch (_) {
+        // Fall through to try as passphrase if available
       }
-    } catch (e) {
-      if (isRecoveryKey && description.passphrase != null) {
-        keyBytes = await MatrixSecretStorage.deriveKeyFromPassphrase(cleaned, description.passphrase!);
-        if (!await MatrixSecretStorage.checkKey(keyBytes, description)) {
-          throw const FormatException('Wrong security key or passphrase');
-        }
-      } else {
+
+      if (resolved == null && description.passphrase != null) {
+        try {
+          final derived = await MatrixSecretStorage.deriveKeyFromPassphrase(
+            cleaned,
+            description.passphrase!,
+          );
+          if (await MatrixSecretStorage.checkKey(derived, description)) {
+            resolved = derived;
+          }
+        } catch (_) {}
+      }
+
+      if (resolved == null) {
         throw const FormatException('Wrong security key or passphrase');
       }
+      keyBytes = resolved;
+    } else {
+      if (description.passphrase == null) {
+        throw const FormatException('This key does not use a passphrase');
+      }
+      final derived = await MatrixSecretStorage.deriveKeyFromPassphrase(
+        cleaned,
+        description.passphrase!,
+      );
+      if (!await MatrixSecretStorage.checkKey(derived, description)) {
+        throw const FormatException('Wrong security key or passphrase');
+      }
+      keyBytes = derived;
     }
 
     final encodedUser = Uri.encodeComponent(_username);
@@ -501,13 +515,11 @@ class MatrixService extends ChangeNotifier {
     final decryptedBase64 = await MatrixSecretStorage.decrypt(keyBytes, 'm.cross_signing.self_signing', payload);
     final decryptedSeed = decodeBase64Unpadded(decryptedBase64);
 
-    if (_deviceKeys == null) {
-      _deviceKeys = await MatrixDeviceKeys.loadOrCreate(
-        userId: _username,
-        deviceId: _deviceId,
-        store: _deviceKeyStore,
-      );
-    }
+    _deviceKeys ??= await MatrixDeviceKeys.loadOrCreate(
+      userId: _username,
+      deviceId: _deviceId,
+      store: _deviceKeyStore,
+    );
     
     final keysQuery = await queryKeys([_username]);
     final deviceKeyObj = keysQuery['device_keys']?[_username]?[_deviceId] as Map<String, dynamic>?;
