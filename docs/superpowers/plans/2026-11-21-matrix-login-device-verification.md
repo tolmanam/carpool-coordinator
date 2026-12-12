@@ -2,8 +2,6 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-> **Location note:** This is the Plan-mode working copy. When execution starts, move it to `docs/superpowers/plans/2026-11-21-matrix-login-device-verification.md` and update the existing plan/spec there.
-
 **Goal:** Finish the Matrix login overhaul and replace the simulated device-verification toggle with real Matrix Secret Storage (SSSS) recovery-key/passphrase verification and cross-signing, following the Element and Cinny flow.
 
 **Architecture:** Add a small, testable SSSS crypto layer (`matrix_ssss.dart`) and a device-key layer (`matrix_device_keys.dart`). `MatrixService` fetches `m.secret_storage.*` account data, validates the recovery key or passphrase against the key's `iv`/`mac`, decrypts `m.cross_signing.self_signing`, signs the current device key with Ed25519, and uploads signatures to `/keys/signatures/upload`. The UI follows Element's single "Security Key" field (try key first, then passphrase) and Cinny's unverified banner/session cards.
@@ -63,7 +61,7 @@
 
 **Interfaces:** Produces a working `flutter` command for every later task.
 
-- [ ] **Step 1: Install/run Flutter**
+- [x] **Step 1: Install/run Flutter**
 
 Docker is unavailable in this environment and podman's rootless mapping is misconfigured, so install Flutter stable locally instead of using the CI image:
 
@@ -79,7 +77,7 @@ flutter --version
 
 Record the exact version in the ledger. If Docker becomes available, prefer the project CI image (`ghcr.io/cirrusci/flutter:stable`) so the SDK matches CI.
 
-- [ ] **Step 2: Fetch dependencies and record the baseline**
+- [x] **Step 2: Fetch dependencies and record the baseline**
 
 ```bash
 flutter pub get
@@ -93,7 +91,7 @@ Expected: existing tests pass; the new tests currently fail. Record the failures
 - New widget tests may hang on `databaseFactoryFfi`.
 - `matrix_service_test.dart` homeserver test performs a real 5-second network lookup.
 
-- [ ] **Step 3: No commit** (environment only)
+- [x] **Step 3: No commit** (environment only)
 
 ---
 
@@ -112,7 +110,7 @@ Expected: existing tests pass; the new tests currently fail. Record the failures
   - `class MatrixSecretStorage { static Future<Uint8List> deriveKeyFromPassphrase(String passphrase, SecretStoragePassphrase info); static Future<bool> checkKey(Uint8List key, SecretStorageKeyDescription description); static Future<String> decrypt(Uint8List key, String secretName, Map<String, dynamic> payload); }`
   - `class MatrixSsssNotConfiguredException implements Exception { final String message; }`
 
-- [ ] **Step 1: Add dependencies**
+- [x] **Step 1: Add dependencies**
 
 In `pubspec.yaml` add:
 
@@ -125,7 +123,7 @@ In `pubspec.yaml` add:
 
 Run `flutter pub get`.
 
-- [ ] **Step 2: Write the failing crypto-vector tests**
+- [x] **Step 2: Write the failing crypto-vector tests**
 
 Create `test/matrix_ssss_test.dart` with these assertions:
 
@@ -195,12 +193,12 @@ test('rejects a bad MAC', () async {
 });
 ```
 
-- [ ] **Step 3: Run the tests to verify they fail**
+- [x] **Step 3: Run the tests to verify they fail**
 
 Run: `flutter test test/matrix_ssss_test.dart`
 Expected: FAIL because `matrix_ssss.dart` does not exist.
 
-- [ ] **Step 4: Implement `lib/services/matrix_ssss.dart`**
+- [x] **Step 4: Implement `lib/services/matrix_ssss.dart`**
 
 Import `Base58Codec` with `package:base58check/base58.dart` and construct it with `Base58Codec('123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz')`. Its `decode` returns `List<int>`; wrap it in `Uint8List.fromList`. Run PBKDF2 with Flutter's `compute` (`package:flutter/foundation.dart`) so it runs off the UI thread on native and still works on web; encode `info.salt` with `utf8.encode(info.salt)` (NOT base64-decoded, matching Matrix spec / Element / Cinny). Use `cryptography`:
 - `Hkdf(hmac: Hmac.sha256(), outputLength: 64).deriveKey(secretKey: SecretKey(key), nonce: List.filled(8, 0), info: utf8.encode(name))`
@@ -211,12 +209,12 @@ Import `Base58Codec` with `package:base58check/base58.dart` and construct it wit
 
 Decode base64 with padding tolerance (`base64.decode(value + '=' * ((4 - value.length % 4) % 4))`). Compare MACs with padding stripped. Throw `FormatException` for invalid key format, bad MAC, or unknown algorithm.
 
-- [ ] **Step 5: Run the tests to verify they pass**
+- [x] **Step 5: Run the tests to verify they pass**
 
 Run: `flutter test test/matrix_ssss_test.dart`
 Expected: PASS (all 8 tests).
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add pubspec.yaml pubspec.lock lib/services/matrix_ssss.dart test/matrix_ssss_test.dart
@@ -236,13 +234,13 @@ git commit -m "feat(crypto): implement Matrix SSSS recovery key and secret decry
 - Produces:
   - `abstract class DeviceKeyStore { Future<String?> read(String key); Future<void> write(String key, String value); Future<void> delete(String key); }`
   - `class FlutterSecureDeviceKeyStore implements DeviceKeyStore { FlutterSecureDeviceKeyStore([FlutterSecureStorage? storage]); }`
-  - `class MatrixDeviceKeys { final String userId; final String deviceId; final Uint8List ed25519Seed; final Uint8List curve25519PrivateKey; String get ed25519PublicKey; String get curve25519PublicKey; Map<String, dynamic> toDeviceKeysJson(); Map<String, dynamic> sign(Map<String, dynamic> object); static Future<MatrixDeviceKeys> fromSeed({required String userId, required String deviceId, required Uint8List seed}); static Future<MatrixDeviceKeys> loadOrCreate({required String userId, required String deviceId, required DeviceKeyStore store}); }`
-  - `Map<String, dynamic> signJson(Map<String, dynamic> object, {required Uint8List seed, required String userId, required String keyId})` — canonical JSON + Ed25519 signature under `ed25519:<keyId>`. `MatrixDeviceKeys.sign` delegates to it with `seed = ed25519Seed`, `keyId = deviceId`.
+  - `class MatrixDeviceKeys { final String userId; final String deviceId; final Uint8List ed25519Seed; final Uint8List curve25519PrivateKey; String get ed25519PublicKey; String get curve25519PublicKey; Map<String, dynamic> toDeviceKeysJson(); Future<Map<String, dynamic>> sign(Map<String, dynamic> object); static Future<MatrixDeviceKeys> fromSeed({required String userId, required String deviceId, required Uint8List seed}); static Future<MatrixDeviceKeys> loadOrCreate({required String userId, required String deviceId, required DeviceKeyStore store}); }`
+  - `Future<Map<String, dynamic>> signJson(Map<String, dynamic> object, {required Uint8List seed, required String userId, required String keyId})` — canonical JSON + Ed25519 signature under `ed25519:<keyId>`. `MatrixDeviceKeys.sign` delegates to it with `seed = ed25519Seed`, `keyId = deviceId`.
   - `String canonicalJsonString(Map<String, dynamic> object)` — removes `signatures`/`unsigned`, then returns canonical JSON.
   - `String encodeBase64Unpadded(List<int> bytes); Uint8List decodeBase64Unpadded(String value);`
   - Test helper (defined in `test/support/in_memory_device_key_store.dart`): `class InMemoryDeviceKeyStore implements DeviceKeyStore` backed by a `Map<String, String>`. `String hex(List<int> bytes)` stays local to each test file.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```dart
 final seed = Uint8List.fromList(List<int>.generate(32, (i) => i));
@@ -274,12 +272,12 @@ test('loadOrCreate persists and reloads the same keys', () async {
 });
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `flutter test test/matrix_device_keys_test.dart`
 Expected: FAIL because the file does not exist.
 
-- [ ] **Step 3: Implement `lib/services/matrix_device_keys.dart`**
+- [x] **Step 3: Implement `lib/services/matrix_device_keys.dart`**
 
 Use `Ed25519().newKeyPairFromSeed(seed)` and `X25519().newKeyPairFromSeed(curve25519Seed)`. Public keys come from `keyPair.publicKey.bytes`, encoded unpadded; the stored Curve25519 private value is the 32-byte seed used to re-derive the key pair. `sign(object)`:
 1. Copy the map, remove `signatures` and `unsigned`.
@@ -289,12 +287,12 @@ Use `Ed25519().newKeyPairFromSeed(seed)` and `X25519().newKeyPairFromSeed(curve2
 
 `loadOrCreate` reads `matrix_ed25519_seed_<deviceId>` and `matrix_curve25519_private_<deviceId>` from the `DeviceKeyStore`, generating and writing them when absent. `FlutterSecureDeviceKeyStore` wraps `FlutterSecureStorage`; tests use `InMemoryDeviceKeyStore` so no platform channel is touched.
 
-- [ ] **Step 4: Run the tests to verify they pass**
+- [x] **Step 4: Run the tests to verify they pass**
 
 Run: `flutter test test/matrix_device_keys_test.dart`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add lib/services/matrix_device_keys.dart test/support/in_memory_device_key_store.dart test/matrix_device_keys_test.dart
@@ -313,7 +311,7 @@ git commit -m "feat(crypto): add Ed25519/X25519 device keys and canonical signin
 - Consumes: `MatrixDeviceKeys.loadOrCreate(...)`, `MatrixDeviceKeys.toDeviceKeysJson()`, `DeviceKeyStore`.
 - Produces: `MatrixService({required DatabaseService dbService, http.Client? client, DeviceKeyStore? deviceKeyStore})`, `MatrixDeviceKeys? get deviceKeys`, and a real `uploadKeys()` payload.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Add a MockClient-based test:
 
@@ -350,12 +348,12 @@ test('uploadKeys publishes real base64 Ed25519 and Curve25519 keys', () async {
 });
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `flutter test test/matrix_service_test.dart -n "uploadKeys publishes"`
 Expected: FAIL because the current payload uses `ed25519_<id>_pubkey` and the misspelled `m.olsen.v1...`.
 
-- [ ] **Step 3: Implement the real upload**
+- [x] **Step 3: Implement the real upload**
 
 In `uploadKeys()`:
 1. Add an optional `DeviceKeyStore? deviceKeyStore` constructor parameter; default to `FlutterSecureDeviceKeyStore()`. Store it in a field and expose `MatrixDeviceKeys? get deviceKeys`.
@@ -366,12 +364,12 @@ In `uploadKeys()`:
 6. Keep the offline/no-login early return.
 7. Update every existing online `MatrixService(...)` construction in `test/matrix_service_test.dart` to pass `deviceKeyStore: InMemoryDeviceKeyStore()` and import `test/support/in_memory_device_key_store.dart`.
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `flutter test test/matrix_service_test.dart -n "uploadKeys publishes"`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add lib/services/matrix_service.dart test/matrix_service_test.dart
@@ -393,7 +391,7 @@ git commit -m "feat(matrix): publish real device keys with Ed25519 self-signatur
   - `Future<bool> verifyCurrentDeviceWithSecurityKey(String keyOrPassphrase)`
   - `bool get isCurrentDeviceVerified`, `String get currentDeviceFingerprint`
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Use a MockClient that serves the login side effects and the SSSS endpoints:
 - `POST /_matrix/client/v3/login` → `{"access_token":"token","user_id":"@alice:example.org","device_id":"DEV123"}`
@@ -402,7 +400,7 @@ Use a MockClient that serves the login side effects and the SSSS endpoints:
 - `GET /_matrix/client/v3/sync` → `{"next_batch":"s1","rooms":{"join":{}}}`
 - `GET /_matrix/client/v3/user/@alice:example.org/account_data/m.secret_storage.default_key` → `{"key":"key1"}`
 - `GET .../m.secret_storage.key.key1` → the known key description from Task 1
-- `GET .../m.cross_signing.self_signing` → the known ciphertext from Task 1
+- `GET .../m.cross_signing.self_signing` → MSC1946 envelope `{"encrypted":{"key1":{"iv":"AAAAAAAAAAAAAAAAAAAAAA==","ciphertext":"2VT2VI90aFWwGXFzQpORhZy3AesH6V2rtThppVnhIE2DsC07eA/USYZshw==","mac":"4puzfI9LUfi+TRqTKfZHCIgFDlc9PBp46n2X4+bkf/I="}}}` with the known ciphertext from Task 1
 - `POST /_matrix/client/v3/keys/query` → device keys for `DEV123` plus `master_keys["@alice:example.org"]`
 - `POST /_matrix/client/v3/keys/signatures/upload` → `{"failures":{}}`
 
@@ -429,12 +427,12 @@ test('reports a missing default key', () async { ... expect(() => service.verify
 test('does not mark verified when signature upload fails', () async { ... expect(service.isCurrentDeviceVerified, isFalse); });
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `flutter test test/matrix_service_test.dart -n "verifies with a recovery key"`
 Expected: FAIL because the current method only checks `length >= 6` and posts a fabricated signature.
 
-- [ ] **Step 3: Implement the flow**
+- [x] **Step 3: Implement the flow**
 
 `verifyCurrentDeviceWithSecurityKey(input)`:
 1. If offline: keep the simulated path (mark verified, persist status, notify).
@@ -449,21 +447,21 @@ Expected: FAIL because the current method only checks `length >= 6` and posts a 
    - Else throw `FormatException('This key does not use a passphrase')`.
    - If `checkKey` fails and the other interpretation is available, retry once (Element behavior: key first, then passphrase).
    - If both fail → `FormatException('Wrong security key or passphrase')`.
-5. Decrypt `m.cross_signing.self_signing` with `MatrixSecretStorage.decrypt(key, 'm.cross_signing.self_signing', payload)`, then `decodeBase64Unpadded`.
+5. Decrypt `m.cross_signing.self_signing` with `MatrixSecretStorage.decrypt(key, 'm.cross_signing.self_signing', (payload['encrypted'] as Map<String, dynamic>)[keyDescription.keyId])`, then `decodeBase64Unpadded`.
 6. Fetch `/keys/query` for `{_username: [_deviceId]}`; require `device_keys[_username][_deviceId]` and `master_keys[_username]`.
 7. Sign the device key with the self-signing key (`Ed25519().newKeyPairFromSeed(decryptedSeed)`), and sign the master key with the device Ed25519 key.
-8. POST `/keys/signatures/upload` with `{userId: {deviceId: signedDevice, masterKeyId: signedMaster}}`, where `masterKeyId` is the master key's own `ed25519:<public key>` id.
+8. POST `/keys/signatures/upload` with `{userId: {deviceId: signedDevice, masterPubKey: signedMaster}}`, where `masterPubKey` is the master key's unprefixed public key (e.g. `<masterPubKey>`).
 9. If the response contains non-empty `failures`, throw. Also throw if the account data or key query response is missing the required fields.
 10. Persist `matrix_device_status_<deviceId> = 'Verified'`, update `_devices` and `_isCurrentDeviceVerified`, call `notifyListeners()`, return `true`.
 
 Add `MatrixSsssNotConfiguredException` (or reuse `FormatException` with a specific message; the tests above expect a typed exception, so add the class in `matrix_ssss.dart`).
 
-- [ ] **Step 4: Run the tests to verify they pass**
+- [x] **Step 4: Run the tests to verify they pass**
 
 Run: `flutter test test/matrix_service_test.dart -n "recovery"`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add lib/services/matrix_service.dart lib/services/matrix_ssss.dart test/matrix_service_test.dart
@@ -481,7 +479,7 @@ git commit -m "feat(matrix): verify sessions with real SSSS and cross-signing"
 **Interfaces:**
 - Produces: correct default status, persisted block/unblock, and clean logout state.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```dart
 test('offline login starts the device as Unverified', () async {
@@ -513,12 +511,12 @@ test('logout clears verification state and fingerprints', () async {
 });
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `flutter test test/matrix_service_test.dart -n "offline login starts"`
 Expected: FAIL because offline defaults to `Verified`.
 
-- [ ] **Step 3: Implement the fixes**
+- [x] **Step 3: Implement the fixes**
 
 - `fetchDevices()` offline default → `'Unverified'`.
 - `blockDevice(id, true)` stores the previous status under `matrix_device_prev_status_<id>`; `blockDevice(id, false)` restores it (default `'Unverified'`).
@@ -529,12 +527,12 @@ Expected: FAIL because offline defaults to `Verified`.
   - `blockDevice updates device status to Blocked and back`: unblock now expects `'Unverified'`.
   - `Matrix device loading and device verification status update`: initial status now expects `'Unverified'`.
 
-- [ ] **Step 4: Run the tests to verify they pass**
+- [x] **Step 4: Run the tests to verify they pass**
 
 Run: `flutter test test/matrix_service_test.dart`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add lib/services/matrix_service.dart test/matrix_service_test.dart
@@ -552,7 +550,7 @@ git commit -m "fix(matrix): correct device verification defaults and lifecycle"
 **Interfaces:**
 - Consumes: `MatrixService.isCurrentDeviceVerified`, `verifyCurrentDeviceWithSecurityKey`, `fetchSecretStorageKey`, `renameDevice`, `blockDevice`, `deleteDevice`.
 
-- [ ] **Step 1: Fix the widget-test harness and write the failing tests**
+- [x] **Step 1: Fix the widget-test harness and write the failing tests**
 
 In `test/settings_device_verification_test.dart`:
 - Use `databaseFactoryFfiNoIsolate`.
@@ -610,12 +608,12 @@ testWidgets('blocking a device persists the red blocked state', (tester) async {
 });
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `flutter test test/settings_device_verification_test.dart`
 Expected: FAIL (provider error, duplicate matcher, missing UI states).
 
-- [ ] **Step 3: Implement the UI**
+- [x] **Step 3: Implement the UI**
 
 - Keep the amber banner only when `!matrix.isCurrentDeviceVerified`.
 - Replace the dialog with Element's single-field flow:
@@ -629,12 +627,12 @@ Expected: FAIL (provider error, duplicate matcher, missing UI states).
 - Add a confirmation dialog before "Sign Out This Device" / "Log Out Device".
 - Keep the action menu: Verify with Security Key (current + unverified), View Fingerprint, Rename, Block/Unblock, Sign Out/Log Out.
 
-- [ ] **Step 4: Run the tests to verify they pass**
+- [x] **Step 4: Run the tests to verify they pass**
 
 Run: `flutter test test/settings_device_verification_test.dart`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add lib/screens/settings_screen.dart test/settings_device_verification_test.dart
@@ -657,7 +655,7 @@ git commit -m "feat(settings): Element-style security key verification and sessi
   - `Future<String> resolveHomeserver(String domainOrUrl)` (network, wraps `discoverHomeserver`)
   - `Future<String> parseHomeserverFromUserId(String input)` (kept for compatibility)
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 - Switch the DB factory to `databaseFactoryFfiNoIsolate`.
 - In `test/matrix_service_test.dart`, replace the network-dependent `parseHomeserverFromUserId` test with a MockClient-backed discovery test and pure `parseHomeserverDomain` assertions:
@@ -703,12 +701,12 @@ testWidgets('SSO button lists identity providers', (tester) async {
 });
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `flutter test test/login_screen_test.dart`
 Expected: FAIL (no auto-detect assertion, no provider buttons, possible hang on `databaseFactoryFfi`).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 - Add the pure `parseHomeserverDomain` to `MatrixService`; make `parseHomeserverFromUserId` call `resolveHomeserver`.
   - `@alice:synapse.local:8448` → `synapse.local:8448` (split on the first `:` only).
@@ -721,12 +719,12 @@ Expected: FAIL (no auto-detect assertion, no provider buttons, possible hang on 
 - Keep the password visibility toggle, device-name field, and clean empty controllers.
 - Default device name to "Carpool Coordinator App".
 
-- [ ] **Step 4: Run the tests to verify they pass**
+- [x] **Step 4: Run the tests to verify they pass**
 
 Run: `flutter test test/login_screen_test.dart`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add lib/screens/login_screen.dart lib/services/matrix_service.dart test/login_screen_test.dart
@@ -742,7 +740,7 @@ git commit -m "feat(login): auto-detect homeserver and surface login flows"
 - Modify: `docs/superpowers/plans/2026-11-21-matrix-login-device-verification.md`, `docs/superpowers/specs/2026-11-21-matrix-login-device-verification-design.md`
 - Test: all suites
 
-- [ ] **Step 1: Run the full suite**
+- [x] **Step 1: Run the full suite**
 
 ```bash
 flutter analyze
@@ -751,7 +749,7 @@ flutter test
 
 Expected: `flutter analyze` reports no errors (warnings from deprecated `withOpacity` are acceptable); all tests pass.
 
-- [ ] **Step 2: Verify the five Review Focus cases manually/with tests**
+- [x] **Step 2: Verify the five Review Focus cases manually/with tests**
 
 1. `@alice:synapse.local:8448` → `https://synapse.local:8448` (Task 7 test).
 2. Recovery key with spaces/newlines decodes (Task 1 test).
@@ -759,7 +757,7 @@ Expected: `flutter analyze` reports no errors (warnings from deprecated `withOpa
 4. No SSSS default key → typed exception and UI guidance (Task 4 + Task 6 tests).
 5. Verified hides banner; block persists and unblock restores prior state (Task 5 + Task 6 tests).
 
-- [ ] **Step 3: Update docs**
+- [x] **Step 3: Update docs**
 
 - `README.md`: add Phase 9 "Matrix Login & Security Key Verification" with the new capabilities.
 - `docs/ROADMAP.md`: add a Phase 9 section and extend the test table with the new test files.
@@ -767,14 +765,14 @@ Expected: `flutter analyze` reports no errors (warnings from deprecated `withOpa
 - `docs/architecture.md`: update the Device Verification State Machine with the SSSS → cross-signing → signature-upload flow.
 - Plan/spec: tick all checkboxes, correct "58 chars" to "48 characters", and reconcile test filenames (`matrix_ssss_test.dart`, `matrix_device_keys_test.dart`, `settings_device_verification_test.dart`, `login_screen_test.dart`).
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add README.md docs/ROADMAP.md docs/USER_STORIES.md docs/architecture.md docs/superpowers/plans/2026-11-21-matrix-login-device-verification.md docs/superpowers/specs/2026-11-21-matrix-login-device-verification-design.md
 git commit -m "docs: document Matrix login and SSSS device verification"
 ```
 
-- [ ] **Step 5: Final feature commit**
+- [x] **Step 5: Final feature commit**
 
 If the working tree still has the original uncommitted changes, stage and commit them as one coherent feature (or split by task as above). Confirm `git status` is clean.
 

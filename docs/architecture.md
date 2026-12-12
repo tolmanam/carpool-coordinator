@@ -138,24 +138,71 @@ To ensure privacy, encrypted message decryption, and device trust:
 ### Device Management Architecture
 1. **Device ID Registration**: Every Matrix session login registers or reuses a unique `device_id` returned by `/_matrix/client/v3/login`.
 2. **Device Key Upload & Query**:
-   - Device keys (Curve25519 identity key and Ed25519 signing key) and one-time keys are uploaded via `/_matrix/client/v3/keys/upload`.
-   - Other room participants' device keys are queried via `/_matrix/client/v3/keys/query`.
-3. **Device Verification State Machine**:
-   - Each user device is tracked locally with a verification state: `Verified`, `Unverified`, or `Blocked`.
-   - Users can manage and verify current and remote devices from `SettingsScreen`.
+   - Device keys (`MatrixDeviceKeys`: Curve25519 identity key and Ed25519 signing key) are generated from cryptographically secure seeds and stored in `flutter_secure_storage` (`DeviceKeyStore`).
+   - Published along with canonical JSON self-signatures and one-time keys via `/_matrix/client/v3/keys/upload`.
+   - Other room participants' device keys and user cross-signing master keys are queried via `/_matrix/client/v3/keys/query`.
+3. **Device Verification State Machine (SSSS & Cross-Signing Flow)**:
+   - Each user session starts in `Unverified` state (amber shield and unverified session warning banner).
+   - **Verification Trigger**: User submits their standard 48-character Matrix Base58 Security Key or recovery passphrase.
+   - **Secret Storage (SSSS)**: `MatrixSecretStorage` fetches `m.secret_storage.default_key` and `m.secret_storage.key.<keyId>` from Matrix account data. For passphrases, derives a 256-bit key via PBKDF2-HMAC-SHA512 (UTF-8 salt, offloaded to background threads via Flutter `compute`). Validates key against description `iv` and `mac`.
+   - **Cross-Signing Decryption**: Decrypts `m.cross_signing.self_signing` ciphertext using AES-256-CTR and verifies HMAC-SHA256 in constant time, recovering the 32-byte Ed25519 self-signing private seed.
+   - **Dual Signing & Signature Upload**:
+     - Signs the current device's Ed25519 public key using the decrypted self-signing key.
+     - Signs the user's master cross-signing public key using the device's Ed25519 private key.
+     - Submits signatures via `POST /_matrix/client/v3/keys/signatures/upload`.
+   - **Verified State**: Persists `Verified` status in `SharedPreferences`, updates in-memory session registry, hides the unverified banner, and renders a green verified shield.
+   - **Blocked State & Restoration**: Blocking a device marks it `Blocked` (red shield) and records its previous status (`Unverified` or `Verified`). Unblocking restores the exact prior status.
+   - **Logout / Reset**: Clears verification state, device keys, and fingerprints upon logout.
 
 ```text
-┌─────────────────────────┐        ┌─────────────────────────┐
-│     Matrix Login        │ ──────>│ Persistent Device ID &  │
-│  (returns device_id)    │        │ Matrix Access Token     │
-└─────────────────────────┘        └────────────┬────────────┘
-                                                │
-                                                ▼
-┌─────────────────────────┐        ┌─────────────────────────┐
-│ Device Key Upload       │ <──────│ Matrix Device Registry  │
-│ (/_matrix/client/v3/   │        │ GET /_matrix/client/v3/ │
-│  keys/upload)           │        │     devices             │
-└─────────────────────────┘        └─────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                            Matrix Login Session                             │
+│                  POST /_matrix/client/v3/login → device_id                  │
+└──────────────────────────────────────┬──────────────────────────────────────┘
+                                       │
+                                       ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│             Device Key Generation & Secure Storage (MatrixDeviceKeys)       │
+│  - Ed25519 signing key + Curve25519 identity key (flutter_secure_storage)   │
+│  - Canonical JSON Ed25519 self-signature                                    │
+│  - POST /_matrix/client/v3/keys/upload                                      │
+└──────────────────────────────────────┬──────────────────────────────────────┘
+                                       │
+                                       ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                    Initial Session State: [Unverified]                      │
+│                (Amber warning banner displayed in UI)                       │
+└──────────────────────────────────────┬──────────────────────────────────────┘
+                                       │
+                    User enters Recovery Key (48-char Base58)
+                    or Recovery Passphrase
+                                       │
+                                       ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                 Matrix Secret Storage (SSSS / MSC1946 / MSC2366)            │
+│  1. GET account_data/m.secret_storage.default_key & key.<keyId>             │
+│  2. MatrixRecoveryKey.decode(key) or PBKDF2-HMAC-SHA512(passphrase)         │
+│  3. Constant-time HMAC-SHA256 MAC validation                                │
+│  4. AES-256-CTR decryption of account_data/m.cross_signing.self_signing      │
+│     → 32-byte Ed25519 self-signing seed recovered                           │
+└──────────────────────────────────────┬──────────────────────────────────────┘
+                                       │
+                                       ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         Dual Cross-Signing & Upload                         │
+│  1. Self-signing key signs current device Ed25519 key                        │
+│  2. Device Ed25519 key signs user's master cross-signing key                │
+│  3. POST /_matrix/client/v3/keys/signatures/upload                          │
+└──────────────────────────────────────┬──────────────────────────────────────┘
+                                       │
+                   ┌───────────────────┴───────────────────┐
+                   ▼                                       ▼
+     ┌───────────────────────────┐           ┌───────────────────────────┐
+     │   State: [Verified]       │           │   Action: [Block Device]  │
+     │ - Green shield icon       │           │ - Red shield icon         │
+     │ - Warning banner hidden   │ ◄───────► │ - State: [Blocked]        │
+     │ - Persisted in storage    │  Unblock  │ - Prior status preserved  │
+     └───────────────────────────┘           └───────────────────────────┘
 ```
 
 ### Room Encryption & Granular Location Privacy

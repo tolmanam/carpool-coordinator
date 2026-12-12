@@ -278,6 +278,35 @@ This document serves as the official, living roadmap and technical tracking guid
 
 ---
 
+### Phase 9: Matrix Login & Security Key Verification
+*Focus: Modernized Element/Cinny login, homeserver auto-discovery, Matrix Secret Storage (SSSS / MSC1946 / MSC2366), cross-signing device verification, and session trust management.*
+
+- [x] **Cinny/Element-Aligned Login & Homeserver Discovery**
+  - **Details**: Pure Matrix ID host and port preservation (`@alice:domain:port` -> `https://domain:port`), homeserver well-known auto-discovery, custom homeserver toggle, debounced dynamic login flow detection (`m.login.password`, `m.login.sso`), clean inputs without prefilled credentials, and SSO identity provider buttons.
+  - **User Stories**: US-401
+  - **Target Files**: `lib/screens/login_screen.dart`, `lib/services/matrix_service.dart`
+  - **Test Target**: `test/login_screen_test.dart`, `test/matrix_service_test.dart`
+
+- [x] **Matrix Secret Storage (SSSS) Cryptographic Primitives (`MatrixSecretStorage`)**
+  - **Details**: Matrix Cryptographic Key Representation Base58 recovery key encoding/decoding (35 bytes = `0x8B 0x01` + 32-byte key + XOR parity = 48 chars in 12 groups of 4), whitespace stripping, PBKDF2-HMAC-SHA512 passphrase key derivation (UTF-8 salt, offloaded via Flutter `compute`), AES-256-CTR and HMAC-SHA256 MAC verification in constant time, and MSC1946 secret payload decryption.
+  - **User Stories**: US-405
+  - **Target Files**: `lib/services/matrix_ssss.dart`
+  - **Test Target**: `test/matrix_ssss_test.dart`
+
+- [x] **Device Key Generation, Canonical JSON & Cross-Signing Upload**
+  - **Details**: Ed25519 and Curve25519 device key generation, secure persistence in `flutter_secure_storage` (`DeviceKeyStore`), canonical JSON normalization, real device keys publishing to `/_matrix/client/v3/keys/upload`, cross-signing self-signing key decryption, and dual signature upload to `/_matrix/client/v3/keys/signatures/upload`.
+  - **User Stories**: US-405
+  - **Target Files**: `lib/services/matrix_device_keys.dart`, `lib/services/matrix_service.dart`
+  - **Test Target**: `test/matrix_device_keys_test.dart`, `test/matrix_service_test.dart`
+
+- [x] **Element-Style Device Verification & Session Management UI**
+  - **Details**: Unverified session warning banner, single "Security Key" modal supporting both 48-character recovery keys and passphrases with inline error guidance, visual trust shields (verified green, unverified amber, blocked red), formatted 4-character Ed25519 key fingerprints, session renaming, confirmation dialogs for device logout/signout, and persistent device blocking with prior state restoration upon unblock.
+  - **User Stories**: US-405
+  - **Target Files**: `lib/screens/settings_screen.dart`, `lib/services/matrix_service.dart`
+  - **Test Target**: `test/settings_device_verification_test.dart`, `test/matrix_service_test.dart`
+
+---
+
 ## 🧪 Summary of Automated Test Suite
 
 | Test File | Covered Functionality | Test Count / Status |
@@ -285,9 +314,14 @@ This document serves as the official, living roadmap and technical tracking guid
 | `test/database_service_test.dart` | SQLite schema, tables, CRUD, cascading deletes, offline queueing, logout cleanup | **Passed** |
 | `test/ical_parser_service_test.dart` | RFC 5545 feed parsing, VEVENT extraction, recurrence expansion | **Passed** |
 | `test/route_optimizer_service_test.dart` | Haversine distance, greedy TSP solver, departure ETA offset calculation | **Passed** |
-| `test/matrix_service_test.dart` | Discovery, authentication, sync loop, device keys, delay alerts, custom events | **Passed** |
+| `test/matrix_service_test.dart` | Discovery, authentication, sync loop, device keys upload, SSSS verification, cross-signing signature upload, delay alerts, custom events | **Passed** |
 | `test/user_stories_test.dart` | Comprehensive coverage for US-101 through US-404, dual-role scenarios C-1–C-5 | **Passed** |
 | `test/widgets_test.dart` | Material 3 widgets (`EmptyStateWidget`, `OnboardingScreen`) | **Passed** |
 | `test/app_info_test.dart` | Compile-time `--dart-define` metadata & `AboutAppDialog` rendering | **Passed** |
 | `test/matrix_rust_sdk_test.dart` | Native matrix-rust-sdk FFI binding initialization, session, & key encryption | **Passed** |
 | `test/background_streaming_test.dart` | Background location streaming, Push Gateway pusher setup & high priority alerts | **Passed** |
+| `test/active_route_screen_test.dart` | Active route empty state, missing coordinates banner, TSP waypoint rendering, PIN verification handoff check-ins | **Passed** |
+| `test/matrix_ssss_test.dart` | SSSS Base58 recovery key codec (48-char), PBKDF2 passphrase derivation, key MAC check, AES-CTR/HMAC secret decryption | **Passed** |
+| `test/matrix_device_keys_test.dart` | Ed25519/X25519 key derivation, canonical JSON normalization, signing, `DeviceKeyStore` secure persistence | **Passed** |
+| `test/settings_device_verification_test.dart` | Settings unverified banner, Element-style Security Key dialog, trust shields, device block/unblock, logout confirmation | **Passed** |
+| `test/login_screen_test.dart` | Clean inputs, Matrix ID host:port detection, custom homeserver toggle, SSO provider list, debounced flow status | **Passed** |
