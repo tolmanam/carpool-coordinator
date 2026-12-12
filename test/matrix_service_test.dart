@@ -848,9 +848,16 @@ void main() {
     test('HTTP 500 on secret_storage.default_key throws generic Exception', () async {
       final matrixService = MatrixService(
         dbService: dbService,
+        deviceKeyStore: InMemoryDeviceKeyStore(),
         client: MockClient((request) async {
           if (request.url.path.endsWith('/login')) {
              return http.Response('{"access_token":"token","user_id":"@alice:example.org","device_id":"DEV123"}', 200);
+          }
+          if (request.url.path.endsWith('/keys/upload')) {
+             return http.Response('{"one_time_key_counts":{}}', 200);
+          }
+          if (request.url.path.endsWith('/sync')) {
+             return http.Response('{"next_batch":"s1","rooms":{"join":{}}}', 200);
           }
           if (request.url.path.endsWith('m.secret_storage.default_key')) {
              return http.Response('Internal Server Error', 500);
