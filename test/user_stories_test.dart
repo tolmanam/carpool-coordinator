@@ -523,5 +523,35 @@ void main() {
       expect(savedDriver.maxDetourMinutes, equals(20));
       expect(savedDriver.supportsBoosterSeats, isTrue);
     });
+
+    test('rapid consecutive attendance check-ins and announcements generate unique IDs without overwriting', () async {
+      const scheduleId = 'sched_rapid_ids';
+      const eventTimestamp = 1700000000000;
+
+      await Future.wait([
+        for (int i = 0; i < 10; i++)
+          matrixService.sendAttendanceCheckin(
+            scheduleId,
+            eventTimestamp,
+            'child_1',
+            i.isEven ? 'pickup' : 'dropoff',
+            'driver_alice',
+          ),
+      ]);
+      await Future.wait([
+        for (int i = 0; i < 10; i++)
+          matrixService.sendScheduleAnnouncement(
+            scheduleId,
+            'Update $i',
+            'Body $i',
+          ),
+      ]);
+
+      final records = await dbService.getAttendanceRecords(scheduleId, eventTimestamp);
+      expect(records.length, equals(10));
+
+      final announcements = await dbService.getAnnouncements(scheduleId);
+      expect(announcements.length, equals(10));
+    });
   });
 }
