@@ -152,7 +152,7 @@ To ensure privacy, encrypted message decryption, and device trust:
      - Submits signatures via `POST /_matrix/client/v3/keys/signatures/upload`.
    - **Verified State**: Persists `Verified` status in `SharedPreferences`, updates in-memory session registry, hides the unverified banner, and renders a green verified shield.
    - **Blocked State & Restoration**: Blocking a device marks it `Blocked` (red shield) and records its previous status (`Unverified` or `Verified`). Unblocking restores the exact prior status.
-   - **Logout / Reset**: Clears verification state, device keys, and fingerprints upon logout.
+   - **Logout / Reset**: Clears verification state and fingerprints and drops the in-memory device-key reference upon logout. Persisted Ed25519/X25519 seeds in `flutter_secure_storage` are retained, since `DeviceKeyStore.delete` is not invoked by `logout()`.
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────┐
