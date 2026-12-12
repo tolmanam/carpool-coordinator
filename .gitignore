@@ -17,5 +17,8 @@ build/
 *.so
 *.dill
 
+# Opencode
+opencode.jsonc
+
 # Superpowers SDD scratch
 .superpowers/
