@@ -169,7 +169,7 @@ test('checks a known key/mac pair', () async {
 test('derives a passphrase key with PBKDF2-HMAC-SHA512', () async {
   final derived = await MatrixSecretStorage.deriveKeyFromPassphrase(
     'password',
-    SecretStoragePassphrase(algorithm: 'm.pbkdf2', iterations: 1000, salt: 'c2FsdA==', bits: 256),
+    SecretStoragePassphrase(algorithm: 'm.pbkdf2', iterations: 1000, salt: 'salt', bits: 256),
   );
   expect(hex(derived), 'afe6c5530785b6cc6b1c6453384731bd5ee432ee549fd42fb6695779ad8a1c5b');
 });
@@ -202,7 +202,7 @@ Expected: FAIL because `matrix_ssss.dart` does not exist.
 
 - [ ] **Step 4: Implement `lib/services/matrix_ssss.dart`**
 
-Import `Base58Codec` with `package:base58check/base58.dart` and construct it with `Base58Codec('123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz')`. Its `decode` returns `List<int>`; wrap it in `Uint8List.fromList`. Run PBKDF2 in `Isolate.run` (or Flutter `compute`) because real accounts use ~500,000 iterations and the derivation can take seconds. Use `cryptography`:
+Import `Base58Codec` with `package:base58check/base58.dart` and construct it with `Base58Codec('123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz')`. Its `decode` returns `List<int>`; wrap it in `Uint8List.fromList`. Run PBKDF2 with Flutter's `compute` (`package:flutter/foundation.dart`) so it runs off the UI thread on native and still works on web; encode `info.salt` with `utf8.encode(info.salt)` (NOT base64-decoded, matching Matrix spec / Element / Cinny). Use `cryptography`:
 - `Hkdf(hmac: Hmac.sha256(), outputLength: 64).deriveKey(secretKey: SecretKey(key), nonce: List.filled(8, 0), info: utf8.encode(name))`
 - `DartAesCtr.with256bits(macAlgorithm: MacAlgorithm.empty, counterBits: 128)` with `nonce: iv` (import `package:cryptography/dart.dart`; the factory default only increments 64 counter bits, while Matrix/OpenSSL use the full 128-bit counter)
 - `Hmac.sha256().calculateMac(ciphertext, secretKey: SecretKey(hmacKey))`
@@ -281,7 +281,7 @@ Expected: FAIL because the file does not exist.
 
 - [ ] **Step 3: Implement `lib/services/matrix_device_keys.dart`**
 
-Use `Ed25519().newKeyPairFromSeed(seed)` and `X25519().newKeyPair()`. Public keys come from `keyPair.publicKey.bytes`, encoded unpadded. `sign(object)`:
+Use `Ed25519().newKeyPairFromSeed(seed)` and `X25519().newKeyPairFromSeed(curve25519Seed)`. Public keys come from `keyPair.publicKey.bytes`, encoded unpadded; the stored Curve25519 private value is the 32-byte seed used to re-derive the key pair. `sign(object)`:
 1. Copy the map, remove `signatures` and `unsigned`.
 2. `utf8.decode(canonicalJson.encode(copy))` from `canonical_json` (`canonicalJson.encode` returns `List<int>` bytes, not a `String`).
 3. `Ed25519().sign(bytes, keyPair: keyPair)`.
@@ -297,7 +297,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add lib/services/matrix_device_keys.dart test/matrix_device_keys_test.dart
+git add lib/services/matrix_device_keys.dart test/support/in_memory_device_key_store.dart test/matrix_device_keys_test.dart
 git commit -m "feat(crypto): add Ed25519/X25519 device keys and canonical signing"
 ```
 
