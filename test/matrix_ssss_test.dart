@@ -53,10 +53,19 @@ void main() {
   });
 
   test('derives a passphrase key with PBKDF2-HMAC-SHA512', () async {
+    await expectLater(
+      MatrixSecretStorage.deriveKeyFromPassphrase(
+        'password',
+        const SecretStoragePassphrase(
+            algorithm: 'm.pbkdf2', iterations: 1000, salt: '', bits: 256),
+      ),
+      throwsFormatException,
+    );
+
     final derived = await MatrixSecretStorage.deriveKeyFromPassphrase(
       'password',
       const SecretStoragePassphrase(
-          algorithm: 'm.pbkdf2', iterations: 1000, salt: 'c2FsdA==', bits: 256),
+          algorithm: 'm.pbkdf2', iterations: 1000, salt: 'salt', bits: 256),
     );
     expect(hex(derived),
         'afe6c5530785b6cc6b1c6453384731bd5ee432ee549fd42fb6695779ad8a1c5b');

@@ -1,10 +1,9 @@
 import 'dart:convert';
-import 'dart:isolate';
-import 'dart:typed_data';
 
 import 'package:base58check/base58.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:cryptography/dart.dart';
+import 'package:flutter/foundation.dart';
 
 /// The base58 alphabet used by Matrix recovery keys.
 const String _base58Alphabet =
@@ -265,7 +264,8 @@ class MatrixSecretStorage {
   /// Derives a secret storage key from a user [passphrase].
   ///
   /// PBKDF2-HMAC-SHA512 can take several seconds for real accounts (~500,000
-  /// iterations), so the work runs on a separate isolate.
+  /// iterations), so the work runs in the background via Flutter's [compute]
+  /// off the UI thread (while remaining compatible with web builds).
   static Future<Uint8List> deriveKeyFromPassphrase(
     String passphrase,
     SecretStoragePassphrase info,
@@ -285,14 +285,19 @@ class MatrixSecretStorage {
         'PBKDF2 key length must be a positive multiple of 8 bits',
       );
     }
+    if (info.salt.isEmpty) {
+      throw const FormatException('PBKDF2 salt cannot be empty');
+    }
 
-    final salt = _decodeBase64(info.salt, 'salt');
-    final iterations = info.iterations;
-    final bits = info.bits;
-
-    final derived = await Isolate.run(
-      () => _derivePbkdf2(passphrase, salt, iterations, bits),
+    final salt = Uint8List.fromList(utf8.encode(info.salt));
+    final params = _Pbkdf2Params(
+      passphrase: passphrase,
+      salt: salt,
+      iterations: info.iterations,
+      bits: info.bits,
     );
+
+    final derived = await compute(_derivePbkdf2, params);
     return Uint8List.fromList(derived);
   }
 
@@ -391,21 +396,16 @@ class MatrixSecretStorage {
     return Uint8List.fromList(derived.bytes);
   }
 
-  /// Runs PBKDF2-HMAC-SHA512 in an isolate.
-  static Future<List<int>> _derivePbkdf2(
-    String passphrase,
-    Uint8List salt,
-    int iterations,
-    int bits,
-  ) async {
+  /// Runs PBKDF2-HMAC-SHA512 in a worker for [compute].
+  static Future<List<int>> _derivePbkdf2(_Pbkdf2Params params) async {
     final pbkdf2 = Pbkdf2(
       macAlgorithm: Hmac.sha512(),
-      iterations: iterations,
-      bits: bits,
+      iterations: params.iterations,
+      bits: params.bits,
     );
     final secretKey = await pbkdf2.deriveKeyFromPassword(
-      password: passphrase,
-      nonce: salt,
+      password: params.passphrase,
+      nonce: params.salt,
     );
     return secretKey.extractBytes();
   }
@@ -440,4 +440,18 @@ class MatrixSecretStorage {
     }
     return difference == 0;
   }
+}
+
+class _Pbkdf2Params {
+  final String passphrase;
+  final Uint8List salt;
+  final int iterations;
+  final int bits;
+
+  const _Pbkdf2Params({
+    required this.passphrase,
+    required this.salt,
+    required this.iterations,
+    required this.bits,
+  });
 }
