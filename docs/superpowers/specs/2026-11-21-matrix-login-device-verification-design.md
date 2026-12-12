@@ -23,7 +23,7 @@ This feature modernizes the login flow and implements authentic **Matrix Securit
 - **Security Key / Passphrase Device Verification**:
   - Implement Matrix Secret Storage (SSSS / MSC1946 / MSC2366) and Cross-Signing trust model.
   - Prompt users with an **Unverified Session** banner when their current device is unverified.
-  - Enable verifying the active session via Matrix standard Base58 Security Key (58 chars formatted in 4-char groups) or Recovery Passphrase.
+  - Enable verifying the active session via Matrix standard Base58 Security Key (48 characters formatted in 12 groups of 4: Base58 of 35 bytes = `0x8B 0x01` + 32-byte key + XOR parity byte) or Recovery Passphrase.
   - Verify and cross-sign the current device, updating its cryptographic trust status.
 - **Element/Cinny Session & Device Management**:
   - In Settings, display active sessions with device ID, name, last active IP/timestamp, and visual trust shields (verified green shield, unverified warning shield, blocked red shield).
@@ -79,20 +79,35 @@ This feature modernizes the login flow and implements authentic **Matrix Securit
   - Device Display Name input (defaults to "Carpool Coordinator App").
   - Form validation with descriptive error dialogs/snackbars for network or credential failures.
 
-### 4.2 Matrix Service & SSSS Key Verification (`lib/services/matrix_service.dart`)
-- **Secret Storage & Cross-Signing Trust**:
-  - Tracks `_isDeviceVerified`, `_crossSigningKeyId`, `_deviceFingerprint`.
-  - Queries `/_matrix/client/v3/keys/query` during `fetchDevices()` to extract device public ed25519 keys and format fingerprints as 4-character blocks (e.g. `AAAA BBBB CCCC DDDD`).
+### 4.2 Matrix Service, SSSS & Device Keys Architecture
+- **Matrix Secret Storage (`lib/services/matrix_ssss.dart`)**:
+  - Implements `MatrixRecoveryKey`: encodes and decodes the canonical Matrix Base58 recovery key representation (35 bytes: `0x8B 0x01` prefix + 32-byte key + XOR parity byte = 48 characters grouped in 12 blocks of 4), stripping all spaces and newlines.
+  - Implements `MatrixSecretStorage`:
+    - Derives 256-bit secret storage key from passphrase using PBKDF2-HMAC-SHA512 with UTF-8 encoded salt offloaded via Flutter's `compute` for web and native compatibility.
+    - Validates key descriptions (`m.secret_storage.v1.aes-hmac-sha2`) against `iv` and `mac` using constant-time MAC comparison.
+    - Decrypts MSC1946 account data (`m.cross_signing.self_signing` ciphertext inside `encrypted[keyId]`) using AES-256-CTR (128-bit counter) and HMAC-SHA256, returning the unpadded base64 Ed25519 self-signing seed.
+    - Provides typed `MatrixSsssNotConfiguredException` when account data lacks default key metadata.
+- **Matrix Device Keys & Canonical Signing (`lib/services/matrix_device_keys.dart`)**:
+  - Implements `MatrixDeviceKeys`: generates and manages Ed25519 signing keys and Curve25519 identity keys.
+  - Pluggable `DeviceKeyStore` interface with `FlutterSecureDeviceKeyStore` (backed by `flutter_secure_storage`) for production and `InMemoryDeviceKeyStore` for testing.
+  - Normalizes payloads via Matrix canonical JSON (sorting keys and stripping `signatures` and `unsigned`), signing payloads asynchronously (`Future<Map<String, dynamic>> sign`).
+- **Matrix Service Integration (`lib/services/matrix_service.dart`)**:
+  - `uploadKeys()`: Loads or generates real Ed25519 and Curve25519 device keys from secure storage, signs device keys with Ed25519, and publishes to `/_matrix/client/v3/keys/upload`.
   - `verifyCurrentDeviceWithSecurityKey(String keyOrPassphrase)`:
-    - Parses standard Matrix Base58 recovery key (58 chars) or derives key from passphrase via PBKDF2/SHA-512.
-    - Validates against homeserver secret storage account data (`m.secret_storage.default_key` / `m.cross_signing.self_signing`) or offline simulated SSSS master key.
-    - If account does not have SSSS configured, provides informative feedback and supports local master trust initialization.
-    - Once validated, marks device as `Verified`, records cross-signing signature, and persists verified device status in SharedPreferences.
-- **Device Management**:
+    - Fetches `m.secret_storage.default_key` and key description from account data.
+    - Resolves key (decodes 48-char Base58 recovery key, or derives key from passphrase).
+    - Decrypts `m.cross_signing.self_signing` seed, derives self-signing key pair, and performs dual signing:
+      - Self-signing key signs current device Ed25519 public key.
+      - Device Ed25519 key signs user's master cross-signing key.
+    - Submits signatures to `POST /_matrix/client/v3/keys/signatures/upload` with outer key `<masterPubKey>`.
+    - Persists `Verified` status in `SharedPreferences`, updates in-memory devices list, and notifies listeners.
+    - Maintains offline simulated verification path when offline mode is toggled.
+- **Device Management & Lifecycle**:
   - `renameDevice(String targetDeviceId, String newDisplayName)`: Calls `PUT /_matrix/client/v3/devices/{deviceId}`.
   - `deleteDevice(String targetDeviceId)`: Calls `DELETE /_matrix/client/v3/devices/{deviceId}`.
-  - `blockDevice(String targetDeviceId, bool blocked)`: Updates device status to/from `'Blocked'`, saving preference and preventing dispatch of sensitive coordinates to that device.
-  - `fetchDevices()`: Populates full `MatrixDevice` metadata including fingerprints and cross-signing status.
+  - `blockDevice(String targetDeviceId, bool blocked)`: Updates device status to/from `'Blocked'`, preserving previous status (`Unverified` or `Verified`) and restoring it upon unblock.
+  - `logout()`: Clears access tokens, wipes verification state, resets current device fingerprints, and empties cached device lists.
+  - `fetchDevices()`: Populates full `MatrixDevice` metadata including real queried Ed25519 fingerprints formatted into 4-character chunks (`AAAA BBBB CCCC DDDD`), showing "Not published" when omitted.
 
 ### 4.3 Models (`lib/models/models.dart`)
 - Update `MatrixDevice` with:
@@ -125,13 +140,37 @@ This feature modernizes the login flow and implements authentic **Matrix Securit
 ---
 
 ## 5. Verification & Testing Strategy
-- **Unit Tests (`test/matrix_service_test.dart`)**:
-  - Test homeserver auto-discovery from `@user:domain.tld`.
-  - Test `verifyCurrentDeviceWithSecurityKey` with valid Base58 recovery key and passphrase.
-  - Test device renaming and revocation.
-  - Test device blocking and unblocking.
-  - Test device fingerprint generation and formatting.
-- **Widget Tests (`test/login_and_verification_widget_test.dart`)**:
-  - Verify `LoginScreen` renders clean inputs, toggles password visibility, and shows custom homeserver fields when toggled.
-  - Verify unverified banner displays when session is unverified.
-  - Verify Security Key dialog triggers verification and updates UI state to verified.
+- **SSSS Crypto Tests (`test/matrix_ssss_test.dart`)**:
+  - Test canonical Base58 recovery key vector encoding and decoding.
+  - Test recovery key decoding with arbitrary whitespace and newlines.
+  - Test rejection of bad parity, prefix, length, and malformed strings.
+  - Test `looksLike` distinguishing recovery keys from passphrases.
+  - Test MAC verification with known key/MAC pairs.
+  - Test PBKDF2-HMAC-SHA512 key derivation with UTF-8 salt and default 256 bits.
+  - Test MSC1946 secret decryption and bad MAC rejection.
+- **Device Keys Tests (`test/matrix_device_keys_test.dart`)**:
+  - Test known Ed25519 and Curve25519 key derivation from seeds.
+  - Test deterministic canonical JSON normalization and signing.
+  - Test `DeviceKeyStore` persistence and reloading with `InMemoryDeviceKeyStore`.
+  - Test key regeneration upon corrupted stored values.
+- **Matrix Service Tests (`test/matrix_service_test.dart`)**:
+  - Test homeserver auto-discovery and pure host:port domain parsing (`parseHomeserverDomain`).
+  - Test real base64 Ed25519 and Curve25519 key publishing to `/keys/upload`.
+  - Test SSSS verification with valid recovery key and passphrase.
+  - Test rejection of malformed or invalid keys without uploading signatures or persisting `Verified`.
+  - Test missing default SSSS key exception handling.
+  - Test signature upload failure preventing `Verified` state transition.
+  - Test device renaming, deletion, blocking with prior state restoration, and clean state purge on logout.
+- **Login Screen Widget Tests (`test/login_screen_test.dart`)**:
+  - Verify `LoginScreen` renders clean inputs without prefilled credentials.
+  - Verify entering Matrix ID auto-detects custom homeserver host and port (`@alice:synapse.local:8448` -> `https://synapse.local:8448`).
+  - Verify debounced login flow status queries ("Password login available", "SSO available", "Server unreachable").
+  - Verify SSO button lists identity providers (Google, GitHub) and reveals token input on selection.
+- **Settings Device Verification Widget Tests (`test/settings_device_verification_test.dart`)**:
+  - Verify unverified session banner displays when current device is unverified.
+  - Verify verified session hides banner and displays green shield icon.
+  - Verify entering wrong security key displays inline error and preserves banner.
+  - Verify missing SSSS default key displays friendly inline error guidance.
+  - Verify blocking a device displays red blocked state and unblocking restores prior state.
+  - Verify signing out / logging out a device displays confirmation dialog.
+  - Verify device cards render "Not published" when Ed25519 fingerprint is omitted.

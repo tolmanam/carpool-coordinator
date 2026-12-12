@@ -16,3 +16,6 @@ db.sqlite
 build/
 *.so
 *.dill
+
+# Superpowers SDD scratch
+.superpowers/

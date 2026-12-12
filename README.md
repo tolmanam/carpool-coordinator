@@ -88,9 +88,9 @@ flutter run -d linux
   * `main.dart` - App entry point with Material Design 3 theme configuration and Provider setup.
   * `models/` - Data models (`Family`, `FamilyMember`, `Schedule`, `Signup`, `LocalIcalEvent`, `RouteWaypoint`).
   * `screens/` - UI screens (`LoginScreen`, `MainTabScreen`, `ScheduleScreen`, `CirclesScreen`, `ActiveRouteScreen`, `SettingsScreen`, `OnboardingScreen`).
-  * `services/` - Core logic services (`DatabaseService` for SQLite, `MatrixService` for Matrix state, `IcalParserService`, `RouteOptimizerService`).
-  * `widgets/` - Reusable UI components (`EmptyStateWidget`).
-* `/test/` - Flutter unit and widget tests (`database_service_test.dart`, `ical_parser_service_test.dart`, `route_optimizer_service_test.dart`, `widgets_test.dart`, `user_stories_test.dart`).
+  * `services/` - Core logic services (`DatabaseService` for SQLite, `MatrixService` for Matrix state, `MatrixSecretStorage` / `MatrixRecoveryKey` for SSSS / MSC1946 recovery & decryption, `MatrixDeviceKeys` for Ed25519/X25519 keys & signing, `IcalParserService`, `RouteOptimizerService`).
+  * `widgets/` - Reusable UI components (`EmptyStateWidget`, `AboutAppDialog`).
+* `/test/` - Flutter unit and widget tests (`database_service_test.dart`, `ical_parser_service_test.dart`, `route_optimizer_service_test.dart`, `widgets_test.dart`, `user_stories_test.dart`, `matrix_service_test.dart`, `matrix_ssss_test.dart`, `matrix_device_keys_test.dart`, `settings_device_verification_test.dart`, `login_screen_test.dart`, `active_route_screen_test.dart`).
 * `/docs/` - Architecture documentation, roadmap (`docs/ROADMAP.md`), user stories (`docs/USER_STORIES.md`), and application screenshots (`docs/screenshots/`).
 
 ---
@@ -139,4 +139,9 @@ For a detailed technical breakdown of deliverable features, user story mappings,
   - Child safety seat / equipment verification matching (US-211).
   - Secure pickup and drop-off child handoff verification with parent PIN (US-212).
   - Emergency route handoff and passenger segment transfer protocol (US-213).
+- [x] **Phase 9: Matrix Login & Security Key Verification**
+  - **Cinny & Element Aligned Login**: Automatic homeserver discovery preserving host and port (`@alice:synapse.local:8448` -> `https://synapse.local:8448`), custom homeserver toggle, debounced dynamic login flow discovery (`m.login.password`, `m.login.sso`), and SSO identity provider buttons.
+  - **Cryptographic Device Verification**: Real Matrix Secret Storage (SSSS, MSC1946 / MSC2366) supporting standard 48-character Base58 recovery keys and PBKDF2-HMAC-SHA512 passphrase derivation via `compute`.
+  - **Cross-Signing & Signature Upload**: Decryption of `m.cross_signing.self_signing`, Ed25519 self-signing and master key signatures uploaded to `/_matrix/client/v3/keys/signatures/upload`.
+  - **Device & Session Management**: Element-style session list with visual trust shields (verified green, unverified amber, blocked red), formatted Ed25519 fingerprints, rename/logout device dialogs, and persistent device blocking with state restoration.
 
