@@ -81,7 +81,156 @@ void main() {
       await matrixService.blockDevice('OFFLINE_DEVICE_1', true);
       expect(matrixService.devices.first.verificationStatus, equals('Blocked'));
       await matrixService.blockDevice('OFFLINE_DEVICE_1', false);
-      expect(matrixService.devices.first.verificationStatus, equals('Verified'));
+      expect(matrixService.devices.first.verificationStatus, equals('Unverified'));
+    });
+
+    test('offline login starts the device as Unverified', () async {
+      matrixService.toggleOfflineMode(true);
+      await matrixService.login('alice', 'password123');
+      expect(matrixService.isCurrentDeviceVerified, isFalse);
+      expect(matrixService.devices.first.verificationStatus, 'Unverified');
+    });
+
+    test('unblock restores the prior status', () async {
+      matrixService.toggleOfflineMode(true);
+      await matrixService.login('alice', 'password123');
+      await matrixService.verifyDevice('OFFLINE_DEVICE_1', 'Unverified');
+      await matrixService.blockDevice('OFFLINE_DEVICE_1', true);
+      expect(matrixService.devices.first.verificationStatus, 'Blocked');
+      await matrixService.blockDevice('OFFLINE_DEVICE_1', false);
+      expect(matrixService.devices.first.verificationStatus, 'Unverified');
+      expect(matrixService.isCurrentDeviceVerified, isFalse);
+    });
+
+    test('unblock restores Verified status and verified flag', () async {
+      matrixService.toggleOfflineMode(true);
+      await matrixService.login('alice', 'password123');
+      await matrixService.verifyDevice('OFFLINE_DEVICE_1', 'Verified');
+      expect(matrixService.isCurrentDeviceVerified, isTrue);
+      await matrixService.blockDevice('OFFLINE_DEVICE_1', true);
+      expect(matrixService.devices.first.verificationStatus, 'Blocked');
+      expect(matrixService.isCurrentDeviceVerified, isFalse);
+      await matrixService.blockDevice('OFFLINE_DEVICE_1', false);
+      expect(matrixService.devices.first.verificationStatus, 'Verified');
+      expect(matrixService.isCurrentDeviceVerified, isTrue);
+    });
+
+    test('double block preserves original prior status', () async {
+      matrixService.toggleOfflineMode(true);
+      await matrixService.login('alice', 'password123');
+      await matrixService.verifyDevice('OFFLINE_DEVICE_1', 'Verified');
+      await matrixService.blockDevice('OFFLINE_DEVICE_1', true);
+      await matrixService.blockDevice('OFFLINE_DEVICE_1', true);
+      await matrixService.blockDevice('OFFLINE_DEVICE_1', false);
+      expect(matrixService.devices.first.verificationStatus, 'Verified');
+      expect(matrixService.isCurrentDeviceVerified, isTrue);
+    });
+
+    test('logout clears verification state and fingerprints', () async {
+      matrixService.toggleOfflineMode(true);
+      await matrixService.login('alice', 'password123');
+      await matrixService.verifyCurrentDeviceWithSecurityKey('Es12 3456 7890 1234');
+      await matrixService.logout();
+      expect(matrixService.isCurrentDeviceVerified, isFalse);
+      expect(matrixService.currentDeviceFingerprint, isEmpty);
+      expect(matrixService.devices, isEmpty);
+      expect(matrixService.deviceKeys, isNull);
+    });
+
+    test('deleteDevice clears previous status', () async {
+      final prefs = await SharedPreferences.getInstance();
+      matrixService.toggleOfflineMode(true);
+      await matrixService.login('alice', 'password123');
+      await matrixService.verifyDevice('REMOTE_DEV', 'Verified');
+      await matrixService.blockDevice('REMOTE_DEV', true);
+      expect(prefs.getString('matrix_device_prev_status_REMOTE_DEV'), equals('Verified'));
+      await matrixService.deleteDevice('REMOTE_DEV');
+      expect(prefs.getString('matrix_device_prev_status_REMOTE_DEV'), isNull);
+      expect(prefs.getString('matrix_device_status_REMOTE_DEV'), isNull);
+    });
+
+    test('online fetchDevices leaves fingerprint empty when keys query omits ed25519 key', () async {
+      final mockClient = MockClient((request) async {
+        if (request.url.path == '/.well-known/matrix/client') {
+          return http.Response(jsonEncode({'m.homeserver': {'base_url': 'https://example.org'}}), 200);
+        }
+        if (request.url.path == '/_matrix/client/v3/login') {
+          return http.Response(
+            jsonEncode({
+              'access_token': 'test_token',
+              'user_id': '@alice:example.org',
+              'device_id': 'ONLINE_DEV_1',
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/_matrix/client/v3/keys/upload') {
+          return http.Response(jsonEncode({'one_time_key_counts': {}}), 200);
+        }
+        if (request.url.path == '/_matrix/client/v3/devices') {
+          return http.Response(
+            jsonEncode({
+              'devices': [
+                {
+                  'device_id': 'ONLINE_DEV_1',
+                  'display_name': 'My Laptop',
+                  'last_seen_ip': '1.2.3.4',
+                  'last_seen_ts': 1700000000000,
+                },
+                {
+                  'device_id': 'ONLINE_DEV_2',
+                  'display_name': 'Other Device',
+                  'last_seen_ip': '1.2.3.5',
+                  'last_seen_ts': 1700000000001,
+                },
+              ]
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/_matrix/client/v3/keys/query') {
+          return http.Response(
+            jsonEncode({
+              'device_keys': {
+                '@alice:example.org': {
+                  'ONLINE_DEV_1': {
+                    'user_id': '@alice:example.org',
+                    'device_id': 'ONLINE_DEV_1',
+                    'algorithms': ['m.ed25519.v1.aes-sha2'],
+                    'keys': {
+                      'curve25519:ONLINE_DEV_1': 'somecurve25519key',
+                    },
+                  },
+                  'ONLINE_DEV_2': {
+                    'user_id': '@alice:example.org',
+                    'device_id': 'ONLINE_DEV_2',
+                    'algorithms': ['m.ed25519.v1.aes-sha2'],
+                    'keys': {},
+                  },
+                }
+              }
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/_matrix/client/v3/sync') {
+          return http.Response(jsonEncode({'next_batch': 's1', 'rooms': {'join': {}}}), 200);
+        }
+        return http.Response('{}', 200);
+      });
+
+      final service = MatrixService(
+        dbService: dbService,
+        client: mockClient,
+        deviceKeyStore: InMemoryDeviceKeyStore(),
+      );
+
+      await service.login('@alice:example.org', 'password123', homeserverUrl: 'https://example.org');
+
+      expect(service.devices.length, equals(2));
+      expect(service.currentDeviceFingerprint, isEmpty);
+      expect(service.devices.first.fingerprint, isEmpty);
+      expect(service.devices[1].fingerprint, isEmpty);
     });
 
     test('renameDevice and deleteDevice manage sessions', () async {
@@ -99,7 +248,7 @@ void main() {
       expect(matrixService.deviceId, equals('OFFLINE_DEVICE_1'));
 
       expect(matrixService.devices.isNotEmpty, isTrue);
-      expect(matrixService.devices.first.verificationStatus, equals('Verified'));
+      expect(matrixService.devices.first.verificationStatus, equals('Unverified'));
 
       // Verify status toggle
       await matrixService.verifyDevice('OFFLINE_DEVICE_1', 'Blocked');

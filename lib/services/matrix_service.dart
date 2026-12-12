@@ -310,7 +310,7 @@ class MatrixService extends ChangeNotifier {
 
     if (_isOffline || !_isLoggedIn) {
       final devId = _deviceId.isNotEmpty ? _deviceId : 'OFFLINE_DEVICE_1';
-      final savedStatus = prefs.getString('matrix_device_status_$devId') ?? 'Verified';
+      final savedStatus = prefs.getString('matrix_device_status_$devId') ?? 'Unverified';
       final mockFingerprint = formatFingerprint('offline_key_${devId.toLowerCase()}');
       _currentDeviceFingerprint = mockFingerprint;
       _isCurrentDeviceVerified = (savedStatus == 'Verified');
@@ -373,9 +373,10 @@ class MatrixService extends ChangeNotifier {
               (isCurr ? 'Unverified' : 'Unverified');
 
           final keyMap = deviceKeys[devId] as Map<String, dynamic>?;
-          final rawKey = keyMap?['keys']?['ed25519:$devId'] as String? ??
-              'ed25519_${devId.toLowerCase().padRight(24, 'x')}';
-          final fingerprint = formatFingerprint(rawKey);
+          final rawKey = keyMap?['keys']?['ed25519:$devId'] as String?;
+          final fingerprint = (rawKey != null && rawKey.isNotEmpty)
+              ? formatFingerprint(rawKey)
+              : '';
 
           if (isCurr) {
             _currentDeviceFingerprint = fingerprint;
@@ -638,6 +639,7 @@ class MatrixService extends ChangeNotifier {
 
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('matrix_device_status_$targetDeviceId');
+    await prefs.remove('matrix_device_prev_status_$targetDeviceId');
 
     if (targetDeviceId == _deviceId) {
       await logout();
@@ -647,19 +649,47 @@ class MatrixService extends ChangeNotifier {
   }
 
   Future<void> blockDevice(String targetDeviceId, bool blocked) async {
-    final status = blocked ? 'Blocked' : 'Verified';
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('matrix_device_status_$targetDeviceId', status);
 
-    _devices = _devices.map((d) {
-      if (d.deviceId == targetDeviceId) {
-        return d.copyWith(verificationStatus: status);
+    if (blocked) {
+      final currentStatus = _devices
+              .where((d) => d.deviceId == targetDeviceId)
+              .map((d) => d.verificationStatus)
+              .firstOrNull ??
+          prefs.getString('matrix_device_status_$targetDeviceId') ??
+          'Unverified';
+
+      if (currentStatus != 'Blocked') {
+        await prefs.setString('matrix_device_prev_status_$targetDeviceId', currentStatus);
       }
-      return d;
-    }).toList();
 
-    if (targetDeviceId == _deviceId) {
-      _isCurrentDeviceVerified = !blocked;
+      await prefs.setString('matrix_device_status_$targetDeviceId', 'Blocked');
+
+      _devices = _devices.map((d) {
+        if (d.deviceId == targetDeviceId) {
+          return d.copyWith(verificationStatus: 'Blocked');
+        }
+        return d;
+      }).toList();
+
+      if (targetDeviceId == _deviceId) {
+        _isCurrentDeviceVerified = false;
+      }
+    } else {
+      final restoredStatus = prefs.getString('matrix_device_prev_status_$targetDeviceId') ?? 'Unverified';
+      await prefs.setString('matrix_device_status_$targetDeviceId', restoredStatus);
+      await prefs.remove('matrix_device_prev_status_$targetDeviceId');
+
+      _devices = _devices.map((d) {
+        if (d.deviceId == targetDeviceId) {
+          return d.copyWith(verificationStatus: restoredStatus);
+        }
+        return d;
+      }).toList();
+
+      if (targetDeviceId == _deviceId) {
+        _isCurrentDeviceVerified = (restoredStatus == 'Verified');
+      }
     }
 
     notifyListeners();
@@ -668,6 +698,9 @@ class MatrixService extends ChangeNotifier {
   Future<void> verifyDevice(String targetDeviceId, String status) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('matrix_device_status_$targetDeviceId', status);
+    if (status != 'Blocked') {
+      await prefs.remove('matrix_device_prev_status_$targetDeviceId');
+    }
 
     _devices = _devices.map((d) {
       if (d.deviceId == targetDeviceId) {
@@ -1378,6 +1411,9 @@ class MatrixService extends ChangeNotifier {
     _deviceId = '';
     _syncToken = '';
     _devices = [];
+    _isCurrentDeviceVerified = false;
+    _currentDeviceFingerprint = '';
+    _deviceKeys = null;
 
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('matrix_access_token');
