@@ -217,6 +217,54 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
           const SizedBox(height: 8),
+
+          // Unverified Session Warning Banner
+          if (!matrix.isCurrentDeviceVerified)
+            Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: Colors.amber.withOpacity(0.12),
+                border: Border.all(color: Colors.amber.shade700),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.shield_outlined, color: Colors.amber.shade800, size: 22),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Current Session is Unverified',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            color: Colors.amber.shade900,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Messages and location streaming may be unencrypted until this session is verified with your Matrix Security Key or Recovery Passphrase.',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                  const SizedBox(height: 10),
+                  ElevatedButton.icon(
+                    onPressed: () => _showSecurityKeyVerificationDialog(context, matrix),
+                    icon: const Icon(Icons.vpn_key, size: 16),
+                    label: const Text('Verify with Security Key'),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.amber.shade800,
+                      foregroundColor: Colors.white,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16.0),
@@ -239,49 +287,178 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     const Text('No registered devices found.')
                   else
                     ...matrix.devices.map((device) {
-                      final isCurrent = device.deviceId == matrix.deviceId;
+                      final isCurrent = device.deviceId == matrix.deviceId || device.isCurrent;
                       Color statusColor = Colors.orange;
                       if (device.verificationStatus == 'Verified') statusColor = Colors.green;
                       if (device.verificationStatus == 'Blocked') statusColor = Colors.red;
 
                       return Container(
-                        margin: const EdgeInsets.only(bottom: 8),
-                        padding: const EdgeInsets.all(12),
+                        margin: const EdgeInsets.only(bottom: 10),
+                        padding: const EdgeInsets.all(14),
                         decoration: BoxDecoration(
-                          border: Border.all(color: theme.colorScheme.outlineVariant),
-                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: isCurrent
+                                ? theme.colorScheme.primary.withOpacity(0.5)
+                                : theme.colorScheme.outlineVariant,
+                            width: isCurrent ? 1.5 : 1.0,
+                          ),
+                          borderRadius: BorderRadius.circular(10),
                         ),
                         child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Icon(
-                              device.verificationStatus == 'Verified'
-                                  ? Icons.verified_user
-                                  : (device.verificationStatus == 'Blocked' ? Icons.block : Icons.gpp_maybe),
-                              color: statusColor,
-                              size: 20,
+                            Padding(
+                              padding: const EdgeInsets.only(top: 2.0),
+                              child: Icon(
+                                device.verificationStatus == 'Verified'
+                                    ? Icons.verified_user
+                                    : (device.verificationStatus == 'Blocked' ? Icons.block : Icons.gpp_maybe),
+                                color: statusColor,
+                                size: 22,
+                              ),
                             ),
                             const SizedBox(width: 12),
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Text(
-                                    '${device.displayName}${isCurrent ? ' (This Device)' : ''}',
-                                    style: const TextStyle(fontWeight: FontWeight.bold),
+                                  Row(
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          device.displayName,
+                                          style: const TextStyle(fontWeight: FontWeight.bold),
+                                        ),
+                                      ),
+                                      if (isCurrent) ...[
+                                        const SizedBox(width: 6),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                          decoration: BoxDecoration(
+                                            color: theme.colorScheme.primaryContainer,
+                                            borderRadius: BorderRadius.circular(4),
+                                          ),
+                                          child: Text(
+                                            'This Device',
+                                            style: TextStyle(
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.bold,
+                                              color: theme.colorScheme.onPrimaryContainer,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
                                   ),
+                                  const SizedBox(height: 3),
                                   Text(
                                     'ID: ${device.deviceId} • Status: ${device.verificationStatus}',
                                     style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant),
                                   ),
+                                  if (device.fingerprint.isNotEmpty) ...[
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      'Fingerprint: ${device.fingerprint}',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontFamily: 'monospace',
+                                        color: theme.colorScheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ],
                                 ],
                               ),
                             ),
                             PopupMenuButton<String>(
-                              onSelected: (val) => matrix.verifyDevice(device.deviceId, val),
+                              onSelected: (val) {
+                                switch (val) {
+                                  case 'verify_key':
+                                    _showSecurityKeyVerificationDialog(context, matrix);
+                                    break;
+                                  case 'view_fingerprint':
+                                    _showFingerprintDialog(context, device);
+                                    break;
+                                  case 'rename':
+                                    _showRenameDeviceDialog(context, matrix, device);
+                                    break;
+                                  case 'block':
+                                    matrix.blockDevice(device.deviceId, true);
+                                    break;
+                                  case 'unblock':
+                                    matrix.blockDevice(device.deviceId, false);
+                                    break;
+                                  case 'delete':
+                                    matrix.deleteDevice(device.deviceId);
+                                    break;
+                                }
+                              },
                               itemBuilder: (ctx) => [
-                                const PopupMenuItem(value: 'Verified', child: Text('Mark as Verified')),
-                                const PopupMenuItem(value: 'Unverified', child: Text('Mark as Unverified')),
-                                const PopupMenuItem(value: 'Blocked', child: Text('Block Device')),
+                                if (isCurrent && device.verificationStatus != 'Verified')
+                                  const PopupMenuItem(
+                                    value: 'verify_key',
+                                    child: Row(
+                                      children: [
+                                        Icon(Icons.vpn_key, size: 18),
+                                        SizedBox(width: 8),
+                                        Text('Verify with Security Key'),
+                                      ],
+                                    ),
+                                  ),
+                                const PopupMenuItem(
+                                  value: 'view_fingerprint',
+                                  child: Row(
+                                    children: [
+                                      Icon(Icons.fingerprint, size: 18),
+                                      SizedBox(width: 8),
+                                      Text('View Fingerprint'),
+                                    ],
+                                  ),
+                                ),
+                                const PopupMenuItem(
+                                  value: 'rename',
+                                  child: Row(
+                                    children: [
+                                      Icon(Icons.edit, size: 18),
+                                      SizedBox(width: 8),
+                                      Text('Rename Session'),
+                                    ],
+                                  ),
+                                ),
+                                if (device.verificationStatus == 'Blocked')
+                                  const PopupMenuItem(
+                                    value: 'unblock',
+                                    child: Row(
+                                      children: [
+                                        Icon(Icons.check_circle_outline, size: 18, color: Colors.green),
+                                        SizedBox(width: 8),
+                                        Text('Unblock Device'),
+                                      ],
+                                    ),
+                                  )
+                                else
+                                  const PopupMenuItem(
+                                    value: 'block',
+                                    child: Row(
+                                      children: [
+                                        Icon(Icons.block, size: 18, color: Colors.red),
+                                        SizedBox(width: 8),
+                                        Text('Block Device'),
+                                      ],
+                                    ),
+                                  ),
+                                PopupMenuItem(
+                                  value: 'delete',
+                                  child: Row(
+                                    children: [
+                                      const Icon(Icons.delete_outline, size: 18, color: Colors.red),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        isCurrent ? 'Sign Out This Device' : 'Log Out Device',
+                                        style: const TextStyle(color: Colors.red),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               ],
                               icon: const Icon(Icons.more_vert, size: 20),
                             ),
@@ -552,6 +729,180 @@ class _SettingsScreenState extends State<SettingsScreen> {
               trailing: const Icon(Icons.chevron_right),
               onTap: () => showAboutAppDialog(context),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showSecurityKeyVerificationDialog(BuildContext context, MatrixService matrix) {
+    final keyController = TextEditingController();
+    bool isVerifying = false;
+    String? errorMessage;
+
+    showDialog(
+      context: context,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Row(
+            children: const [
+              Icon(Icons.vpn_key, color: Colors.blue),
+              SizedBox(width: 8),
+              Text('Verify Session with Security Key'),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Enter your Matrix Recovery Key (Base58, e.g. from Element: "Es...") or Recovery Passphrase to verify this session and establish cryptographic trust.',
+                  style: TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: keyController,
+                  decoration: InputDecoration(
+                    labelText: 'Recovery Key or Passphrase',
+                    hintText: 'Es12 3456 ... or passphrase',
+                    border: const OutlineInputBorder(),
+                    prefixIcon: const Icon(Icons.lock_reset),
+                    errorText: errorMessage,
+                  ),
+                  autofocus: true,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Tip: In Element or Cinny, find your recovery key in Settings > Security & Privacy > Recovery Key.',
+                  style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogCtx),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: isVerifying
+                  ? null
+                  : () async {
+                      final input = keyController.text.trim();
+                      if (input.isEmpty) {
+                        setDialogState(() => errorMessage = 'Key or Passphrase cannot be empty');
+                        return;
+                      }
+                      setDialogState(() {
+                        isVerifying = true;
+                        errorMessage = null;
+                      });
+
+                      try {
+                        await matrix.verifyCurrentDeviceWithSecurityKey(input);
+                        if (mounted) {
+                          Navigator.pop(dialogCtx);
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Session verified successfully!'),
+                              backgroundColor: Colors.green,
+                            ),
+                          );
+                        }
+                      } catch (e) {
+                        setDialogState(() {
+                          isVerifying = false;
+                          errorMessage = e.toString().replaceAll('Exception: ', '');
+                        });
+                      }
+                    },
+              child: isVerifying
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text('Verify Session'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showFingerprintDialog(BuildContext context, MatrixDevice device) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Row(
+          children: const [
+            Icon(Icons.fingerprint, color: Colors.blue),
+            SizedBox(width: 8),
+            Text('Cryptographic Fingerprint'),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Device: ${device.displayName}', style: const TextStyle(fontWeight: FontWeight.bold)),
+            Text('Device ID: ${device.deviceId}', style: const TextStyle(fontSize: 12)),
+            const SizedBox(height: 12),
+            const Text('Ed25519 Identity Key Fingerprint:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.all(10),
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.surfaceVariant.withOpacity(0.5),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: SelectableText(
+                device.fingerprint.isNotEmpty ? device.fingerprint : 'No cryptographic key available',
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 13, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showRenameDeviceDialog(BuildContext context, MatrixService matrix, MatrixDevice device) {
+    final controller = TextEditingController(text: device.displayName);
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Rename Device Session'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(
+            labelText: 'Device Display Name',
+            border: OutlineInputBorder(),
+          ),
+          autofocus: true,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              final newName = controller.text.trim();
+              if (newName.isNotEmpty) {
+                await matrix.renameDevice(device.deviceId, newName);
+              }
+              if (mounted) Navigator.pop(ctx);
+            },
+            child: const Text('Save'),
           ),
         ],
       ),

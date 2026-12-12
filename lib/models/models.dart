@@ -516,6 +516,8 @@ class MatrixDevice {
   final String lastSeenIp;
   final int lastSeenTs;
   final String verificationStatus; // 'Verified' | 'Unverified' | 'Blocked'
+  final String fingerprint;
+  final bool isCurrent;
 
   MatrixDevice({
     required this.deviceId,
@@ -523,6 +525,8 @@ class MatrixDevice {
     this.lastSeenIp = '',
     this.lastSeenTs = 0,
     this.verificationStatus = 'Unverified',
+    this.fingerprint = '',
+    this.isCurrent = false,
   });
 
   MatrixDevice copyWith({
@@ -531,6 +535,8 @@ class MatrixDevice {
     String? lastSeenIp,
     int? lastSeenTs,
     String? verificationStatus,
+    String? fingerprint,
+    bool? isCurrent,
   }) {
     return MatrixDevice(
       deviceId: deviceId ?? this.deviceId,
@@ -538,6 +544,8 @@ class MatrixDevice {
       lastSeenIp: lastSeenIp ?? this.lastSeenIp,
       lastSeenTs: lastSeenTs ?? this.lastSeenTs,
       verificationStatus: verificationStatus ?? this.verificationStatus,
+      fingerprint: fingerprint ?? this.fingerprint,
+      isCurrent: isCurrent ?? this.isCurrent,
     );
   }
 
@@ -547,13 +555,23 @@ class MatrixDevice {
         'last_seen_ip': lastSeenIp,
         'last_seen_ts': lastSeenTs,
         'verification_status': verificationStatus,
+        'fingerprint': fingerprint,
+        'is_current': isCurrent ? 1 : 0,
       };
 
-  factory MatrixDevice.fromMap(Map<String, dynamic> map) => MatrixDevice(
-        deviceId: map['device_id'] as String? ?? '',
-        displayName: map['display_name'] as String? ?? map['device_id'] as String? ?? 'Unknown Device',
-        lastSeenIp: map['last_seen_ip'] as String? ?? '',
-        lastSeenTs: map['last_seen_ts'] as int? ?? 0,
-        verificationStatus: map['verification_status'] as String? ?? 'Unverified',
-      );
+  factory MatrixDevice.fromMap(Map<String, dynamic> map, {String? currentDeviceId}) {
+    final devId = map['device_id'] as String? ?? '';
+    final isCurr = (currentDeviceId != null && currentDeviceId.isNotEmpty && devId == currentDeviceId) ||
+        (map['is_current'] == 1 || map['is_current'] == true);
+
+    return MatrixDevice(
+      deviceId: devId,
+      displayName: map['display_name'] as String? ?? (devId.isNotEmpty ? devId : 'Unknown Device'),
+      lastSeenIp: map['last_seen_ip'] as String? ?? '',
+      lastSeenTs: map['last_seen_ts'] as int? ?? 0,
+      verificationStatus: map['verification_status'] as String? ?? 'Unverified',
+      fingerprint: map['fingerprint'] as String? ?? '',
+      isCurrent: isCurr,
+    );
+  }
 }

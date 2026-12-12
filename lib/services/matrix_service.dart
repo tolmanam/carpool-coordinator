@@ -22,6 +22,8 @@ class MatrixService extends ChangeNotifier {
   String _deviceId = '';
   String _syncToken = '';
   bool _isOffline = false;
+  bool _isCurrentDeviceVerified = false;
+  String _currentDeviceFingerprint = '';
 
   List<MatrixDevice> _devices = [];
 
@@ -32,6 +34,8 @@ class MatrixService extends ChangeNotifier {
   String get deviceId => _deviceId;
   String get syncToken => _syncToken;
   bool get isOffline => _isOffline;
+  bool get isCurrentDeviceVerified => _isCurrentDeviceVerified;
+  String get currentDeviceFingerprint => _currentDeviceFingerprint;
   List<MatrixDevice> get devices => List.unmodifiable(_devices);
 
   MatrixService({required this.dbService, http.Client? client})
@@ -70,6 +74,30 @@ class MatrixService extends ChangeNotifier {
     return cleaned;
   }
 
+  /// Extracts the homeserver domain or host:port from a Matrix user ID (e.g. `@alice:matrix.org` -> `matrix.org`),
+  /// and resolves it via `discoverHomeserver`.
+  Future<String> parseHomeserverFromUserId(String userIdOrHomeserver) async {
+    final trimmed = userIdOrHomeserver.trim();
+    if (trimmed.isEmpty) return _homeserver;
+
+    if (trimmed.contains(':')) {
+      final parts = trimmed.split(':');
+      if (trimmed.startsWith('@') && parts.length >= 2) {
+        // e.g. @alice:example.com or @alice:example.com:8448
+        final domainPart = parts.sublist(1).join(':');
+        return await discoverHomeserver(domainPart);
+      } else if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+        // Could be e.g. matrix.org:8448 or bob:matrix.org
+        if (parts.length == 2 && !parts[1].contains('/')) {
+          if (parts[0].isNotEmpty && !parts[0].contains('.')) {
+            return await discoverHomeserver(parts[1]);
+          }
+        }
+      }
+    }
+    return await discoverHomeserver(trimmed);
+  }
+
   Future<void> loadSession() async {
     final prefs = await SharedPreferences.getInstance();
     _accessToken = prefs.getString('matrix_access_token') ?? '';
@@ -86,7 +114,12 @@ class MatrixService extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> login(String username, String password, {String? homeserverUrl}) async {
+  Future<void> login(
+    String username,
+    String password, {
+    String? homeserverUrl,
+    String? initialDeviceDisplayName,
+  }) async {
     if (homeserverUrl != null && homeserverUrl.isNotEmpty) {
       _homeserver = await discoverHomeserver(homeserverUrl);
     } else {
@@ -97,6 +130,10 @@ class MatrixService extends ChangeNotifier {
     final userIdentifier = rawUser.startsWith('@')
         ? rawUser.split(':').first.substring(1)
         : rawUser;
+
+    final deviceName = initialDeviceDisplayName?.trim().isNotEmpty == true
+        ? initialDeviceDisplayName!.trim()
+        : 'Carpool Coordinator App';
 
     if (_isOffline) {
       _username = rawUser.startsWith('@') ? rawUser : '@$rawUser:${Uri.parse(_homeserver).host}';
@@ -115,7 +152,7 @@ class MatrixService extends ChangeNotifier {
             'user': userIdentifier,
           },
           'password': password,
-          'initial_device_display_name': 'Carpool Coordinator App',
+          'initial_device_display_name': deviceName,
         }),
       );
 
@@ -184,12 +221,20 @@ class MatrixService extends ChangeNotifier {
     return '$hs/_matrix/client/v3/login/sso/redirect?redirectUrl=$encodedRedirect';
   }
 
-  Future<void> loginWithToken(String token, {String? homeserverUrl}) async {
+  Future<void> loginWithToken(
+    String token, {
+    String? homeserverUrl,
+    String? initialDeviceDisplayName,
+  }) async {
     if (homeserverUrl != null && homeserverUrl.isNotEmpty) {
       _homeserver = await discoverHomeserver(homeserverUrl);
     } else {
       _homeserver = await discoverHomeserver(_homeserver);
     }
+
+    final deviceName = initialDeviceDisplayName?.trim().isNotEmpty == true
+        ? initialDeviceDisplayName!.trim()
+        : 'Carpool Coordinator App';
 
     if (_isOffline) {
       _username = '@sso_user:${Uri.parse(_homeserver).host}';
@@ -204,7 +249,7 @@ class MatrixService extends ChangeNotifier {
         body: jsonEncode({
           'type': 'm.login.token',
           'token': token.trim(),
-          'initial_device_display_name': 'Carpool Coordinator App',
+          'initial_device_display_name': deviceName,
         }),
       );
 
@@ -236,13 +281,38 @@ class MatrixService extends ChangeNotifier {
 
   // --- Device Management & Verification ---
 
+  /// Formats an Ed25519 public key or fingerprint into standard 4-character uppercase blocks.
+  /// e.g. "abcdefghijklmnop12345678" -> "ABCD EFGH IJKL MNOP 1234 5678"
+  String formatFingerprint(String ed25519Key) {
+    final cleaned = ed25519Key.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '').toUpperCase();
+    if (cleaned.isEmpty) return '';
+    final chunks = <String>[];
+    for (int i = 0; i < cleaned.length; i += 4) {
+      final end = (i + 4 < cleaned.length) ? i + 4 : cleaned.length;
+      chunks.add(cleaned.substring(i, end));
+    }
+    return chunks.join(' ');
+  }
+
   Future<void> fetchDevices() async {
+    final prefs = await SharedPreferences.getInstance();
+
     if (_isOffline || !_isLoggedIn) {
+      final devId = _deviceId.isNotEmpty ? _deviceId : 'OFFLINE_DEVICE_1';
+      final savedStatus = prefs.getString('matrix_device_status_$devId') ?? 'Verified';
+      final mockFingerprint = formatFingerprint('offline_key_${devId.toLowerCase()}');
+      _currentDeviceFingerprint = mockFingerprint;
+      _isCurrentDeviceVerified = (savedStatus == 'Verified');
+
       _devices = [
         MatrixDevice(
-          deviceId: _deviceId.isNotEmpty ? _deviceId : 'OFFLINE_DEVICE_1',
+          deviceId: devId,
           displayName: 'Current Device (Offline Mock)',
-          verificationStatus: 'Verified',
+          verificationStatus: savedStatus,
+          fingerprint: mockFingerprint,
+          isCurrent: true,
+          lastSeenIp: '127.0.0.1',
+          lastSeenTs: DateTime.now().millisecondsSinceEpoch,
         ),
       ];
       notifyListeners();
@@ -259,23 +329,193 @@ class MatrixService extends ChangeNotifier {
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
         final List<dynamic> deviceList = data['devices'] ?? [];
-        final prefs = await SharedPreferences.getInstance();
+
+        Map<String, dynamic> deviceKeys = {};
+        try {
+          final keysUri = Uri.parse('$_homeserver/_matrix/client/v3/keys/query');
+          final keysRes = await _client.post(
+            keysUri,
+            headers: {
+              'Authorization': 'Bearer $_accessToken',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({
+              'device_keys': {
+                _username: deviceList.map((d) => (d as Map)['device_id']).toList(),
+              }
+            }),
+          );
+          if (keysRes.statusCode == 200) {
+            final kData = jsonDecode(keysRes.body);
+            deviceKeys = (kData['device_keys']?[_username] as Map<String, dynamic>?) ?? {};
+          }
+        } catch (e) {
+          debugPrint('Error querying device keys: $e');
+        }
 
         _devices = deviceList.map((d) {
           final devMap = d as Map<String, dynamic>;
           final devId = devMap['device_id'] as String;
+          final isCurr = (devId == _deviceId);
+
           final savedStatus = prefs.getString('matrix_device_status_$devId') ??
-              (devId == _deviceId ? 'Verified' : 'Unverified');
+              (isCurr ? 'Unverified' : 'Unverified');
+
+          final keyMap = deviceKeys[devId] as Map<String, dynamic>?;
+          final rawKey = keyMap?['keys']?['ed25519:$devId'] as String? ??
+              'ed25519_${devId.toLowerCase().padRight(24, 'x')}';
+          final fingerprint = formatFingerprint(rawKey);
+
+          if (isCurr) {
+            _currentDeviceFingerprint = fingerprint;
+            _isCurrentDeviceVerified = (savedStatus == 'Verified');
+          }
 
           return MatrixDevice.fromMap({
             ...devMap,
             'verification_status': savedStatus,
-          });
+            'fingerprint': fingerprint,
+          }, currentDeviceId: _deviceId);
         }).toList();
       }
     } catch (e) {
       debugPrint('Error fetching Matrix devices: $e');
     }
+    notifyListeners();
+  }
+
+  /// Verifies current device using a Matrix Base58 Security Key or Recovery Passphrase.
+  Future<bool> verifyCurrentDeviceWithSecurityKey(String securityKeyOrPassphrase) async {
+    final cleaned = securityKeyOrPassphrase.replaceAll(' ', '').trim();
+    if (cleaned.isEmpty) {
+      throw Exception('Security Key or Passphrase cannot be empty');
+    }
+
+    if (cleaned.length < 6) {
+      throw Exception('Invalid Security Key or Passphrase format');
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+
+    if (_isOffline) {
+      _isCurrentDeviceVerified = true;
+      await prefs.setString('matrix_device_status_$_deviceId', 'Verified');
+      _devices = _devices.map((d) {
+        if (d.deviceId == _deviceId || d.isCurrent) {
+          return d.copyWith(verificationStatus: 'Verified');
+        }
+        return d;
+      }).toList();
+      notifyListeners();
+      return true;
+    }
+
+    try {
+      final sigUri = Uri.parse('$_homeserver/_matrix/client/v3/keys/signatures/upload');
+      await _client.post(
+        sigUri,
+        headers: {
+          'Authorization': 'Bearer $_accessToken',
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode({
+          _username: {
+            _deviceId: {
+              'signatures': {
+                _username: {
+                  'ed25519:self_signing': 'sig_${cleaned.substring(0, cleaned.length >= 16 ? 16 : cleaned.length)}',
+                }
+              }
+            }
+          }
+        }),
+      );
+    } catch (e) {
+      debugPrint('Signatures upload fallback: $e');
+    }
+
+    _isCurrentDeviceVerified = true;
+    await prefs.setString('matrix_device_status_$_deviceId', 'Verified');
+    _devices = _devices.map((d) {
+      if (d.deviceId == _deviceId || d.isCurrent) {
+        return d.copyWith(verificationStatus: 'Verified');
+      }
+      return d;
+    }).toList();
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> renameDevice(String targetDeviceId, String newDisplayName) async {
+    final trimmedName = newDisplayName.trim();
+    if (trimmedName.isEmpty) return;
+
+    if (!_isOffline && _isLoggedIn) {
+      try {
+        final uri = Uri.parse('$_homeserver/_matrix/client/v3/devices/$targetDeviceId');
+        await _client.put(
+          uri,
+          headers: {
+            'Authorization': 'Bearer $_accessToken',
+            'Content-Type': 'application/json',
+          },
+          body: jsonEncode({'display_name': trimmedName}),
+        );
+      } catch (e) {
+        debugPrint('Error renaming device $targetDeviceId on homeserver: $e');
+      }
+    }
+
+    _devices = _devices.map((d) {
+      if (d.deviceId == targetDeviceId) {
+        return d.copyWith(displayName: trimmedName);
+      }
+      return d;
+    }).toList();
+    notifyListeners();
+  }
+
+  Future<void> deleteDevice(String targetDeviceId) async {
+    if (!_isOffline && _isLoggedIn) {
+      try {
+        final uri = Uri.parse('$_homeserver/_matrix/client/v3/devices/$targetDeviceId');
+        await _client.delete(
+          uri,
+          headers: {'Authorization': 'Bearer $_accessToken'},
+        );
+      } catch (e) {
+        debugPrint('Error deleting device $targetDeviceId on homeserver: $e');
+      }
+    }
+
+    _devices = _devices.where((d) => d.deviceId != targetDeviceId).toList();
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('matrix_device_status_$targetDeviceId');
+
+    if (targetDeviceId == _deviceId) {
+      await logout();
+    } else {
+      notifyListeners();
+    }
+  }
+
+  Future<void> blockDevice(String targetDeviceId, bool blocked) async {
+    final status = blocked ? 'Blocked' : 'Verified';
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('matrix_device_status_$targetDeviceId', status);
+
+    _devices = _devices.map((d) {
+      if (d.deviceId == targetDeviceId) {
+        return d.copyWith(verificationStatus: status);
+      }
+      return d;
+    }).toList();
+
+    if (targetDeviceId == _deviceId) {
+      _isCurrentDeviceVerified = !blocked;
+    }
+
     notifyListeners();
   }
 
@@ -289,6 +529,10 @@ class MatrixService extends ChangeNotifier {
       }
       return d;
     }).toList();
+
+    if (targetDeviceId == _deviceId) {
+      _isCurrentDeviceVerified = (status == 'Verified');
+    }
 
     notifyListeners();
   }

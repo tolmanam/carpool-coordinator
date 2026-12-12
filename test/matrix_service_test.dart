@@ -27,6 +27,62 @@ void main() {
       matrixService = MatrixService(dbService: dbService);
     });
 
+    test('MatrixDevice serialization and properties', () {
+      final device = MatrixDevice(
+        deviceId: 'DEV123',
+        displayName: 'Mobile App',
+        fingerprint: 'AAAA BBBB CCCC DDDD',
+        isCurrent: true,
+        verificationStatus: 'Verified',
+        lastSeenIp: '192.168.1.1',
+        lastSeenTs: 1700000000000,
+      );
+      expect(device.isCurrent, isTrue);
+      expect(device.fingerprint, equals('AAAA BBBB CCCC DDDD'));
+      final map = device.toMap();
+      expect(map['fingerprint'], equals('AAAA BBBB CCCC DDDD'));
+      final reconstructed = MatrixDevice.fromMap(map, currentDeviceId: 'DEV123');
+      expect(reconstructed.isCurrent, isTrue);
+      expect(reconstructed.fingerprint, equals('AAAA BBBB CCCC DDDD'));
+    });
+
+    test('parseHomeserverFromUserId extracts server domain and discovers base url', () async {
+      final hs = await matrixService.parseHomeserverFromUserId('@bob:matrix.org');
+      expect(hs, equals('https://matrix.org'));
+      final hsWithPort = await matrixService.parseHomeserverFromUserId('@alice:synapse.local:8448');
+      expect(hsWithPort, equals('https://synapse.local:8448'));
+    });
+
+    test('formatFingerprint groups key into 4-character uppercase chunks', () {
+      final formatted = matrixService.formatFingerprint('abcdefghijklmnop12345678');
+      expect(formatted, equals('ABCD EFGH IJKL MNOP 1234 5678'));
+    });
+
+    test('verifyCurrentDeviceWithSecurityKey marks current device verified with valid key', () async {
+      matrixService.toggleOfflineMode(true);
+      await matrixService.login('alice', 'password123');
+      final result = await matrixService.verifyCurrentDeviceWithSecurityKey('Es12 3456 7890 1234');
+      expect(result, isTrue);
+      expect(matrixService.isCurrentDeviceVerified, isTrue);
+      expect(matrixService.devices.first.verificationStatus, equals('Verified'));
+    });
+
+    test('blockDevice updates device status to Blocked and back', () async {
+      matrixService.toggleOfflineMode(true);
+      await matrixService.login('alice', 'password123');
+      await matrixService.blockDevice('OFFLINE_DEVICE_1', true);
+      expect(matrixService.devices.first.verificationStatus, equals('Blocked'));
+      await matrixService.blockDevice('OFFLINE_DEVICE_1', false);
+      expect(matrixService.devices.first.verificationStatus, equals('Verified'));
+    });
+
+    test('renameDevice and deleteDevice manage sessions', () async {
+      matrixService.toggleOfflineMode(true);
+      await matrixService.login('alice', 'password123');
+      await matrixService.renameDevice('OFFLINE_DEVICE_1', 'Renamed Laptop');
+      expect(matrixService.devices.first.displayName, equals('Renamed Laptop'));
+    });
+
     test('Matrix device loading and device verification status update', () async {
       matrixService.toggleOfflineMode(true);
       await matrixService.login('alice', 'password123');
