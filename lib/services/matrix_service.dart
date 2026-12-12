@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'database_service.dart';
+import 'matrix_device_keys.dart';
 import 'matrix_rust_sdk_binding.dart';
 import '../models/models.dart';
 
@@ -14,6 +15,8 @@ class MatrixService extends ChangeNotifier {
   MatrixRustSdkBinding? get rustSdkBinding => _rustSdkBinding;
   final DatabaseService dbService;
   final http.Client _client;
+  final DeviceKeyStore _deviceKeyStore;
+  MatrixDeviceKeys? _deviceKeys;
 
   bool _isLoggedIn = false;
   String _username = '';
@@ -36,10 +39,15 @@ class MatrixService extends ChangeNotifier {
   bool get isOffline => _isOffline;
   bool get isCurrentDeviceVerified => _isCurrentDeviceVerified;
   String get currentDeviceFingerprint => _currentDeviceFingerprint;
+  MatrixDeviceKeys? get deviceKeys => _deviceKeys;
   List<MatrixDevice> get devices => List.unmodifiable(_devices);
 
-  MatrixService({required this.dbService, http.Client? client})
-      : _client = client ?? http.Client();
+  MatrixService({
+    required this.dbService,
+    http.Client? client,
+    DeviceKeyStore? deviceKeyStore,
+  })  : _client = client ?? http.Client(),
+        _deviceKeyStore = deviceKeyStore ?? FlutterSecureDeviceKeyStore();
 
   String _cleanUrl(String url) {
     var cleaned = url.trim();
@@ -541,6 +549,14 @@ class MatrixService extends ChangeNotifier {
     if (_isOffline || !_isLoggedIn) return;
 
     try {
+      _deviceKeys = await MatrixDeviceKeys.loadOrCreate(
+        userId: _username,
+        deviceId: _deviceId,
+        store: _deviceKeyStore,
+      );
+      final signedDeviceKeys =
+          await _deviceKeys!.sign(_deviceKeys!.toDeviceKeysJson());
+
       final uri = Uri.parse('$_homeserver/_matrix/client/v3/keys/upload');
       await _client.post(
         uri,
@@ -549,18 +565,7 @@ class MatrixService extends ChangeNotifier {
           'Authorization': 'Bearer $_accessToken',
         },
         body: jsonEncode({
-          'device_keys': {
-            'user_id': _username,
-            'device_id': _deviceId,
-            'algorithms': [
-              'm.olsen.v1.curve25519-aes-sha2',
-              'm.megolm.v1.aes-sha2',
-            ],
-            'keys': {
-              'curve25519:$_deviceId': 'mock_curve25519_key_$_deviceId',
-              'ed25519:$_deviceId': 'mock_ed25519_key_$_deviceId',
-            },
-          },
+          'device_keys': signedDeviceKeys,
         }),
       );
     } catch (e) {

@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:carpool_coordinator/models/models.dart';
 import 'package:carpool_coordinator/services/database_service.dart';
 import 'package:carpool_coordinator/services/matrix_service.dart';
+import 'support/in_memory_device_key_store.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -25,7 +26,10 @@ void main() {
       SharedPreferences.setMockInitialValues({});
       dbService = DatabaseService();
       await dbService.initDatabase(inMemoryPath: inMemoryDatabasePath);
-      matrixService = MatrixService(dbService: dbService);
+      matrixService = MatrixService(
+        dbService: dbService,
+        deviceKeyStore: InMemoryDeviceKeyStore(),
+      );
     });
 
     test('MatrixDevice serialization and properties', () {
@@ -190,7 +194,11 @@ void main() {
         return http.Response('{}', 200);
       });
 
-      final service = MatrixService(dbService: dbService, client: mockClient);
+      final service = MatrixService(
+        dbService: dbService,
+        client: mockClient,
+        deviceKeyStore: InMemoryDeviceKeyStore(),
+      );
       await service.login('alice', 'password123', homeserverUrl: 'https://matrix.org');
       expect(service.isLoggedIn, isTrue);
 
@@ -271,13 +279,53 @@ void main() {
         return http.Response('{}', 200);
       });
 
-      final service = MatrixService(dbService: dbService, client: mockClient);
+      final service = MatrixService(
+        dbService: dbService,
+        client: mockClient,
+        deviceKeyStore: InMemoryDeviceKeyStore(),
+      );
       await service.loginWithToken('valid_sso_token', homeserverUrl: 'https://matrix.org');
 
       expect(service.isLoggedIn, isTrue);
       expect(service.username, equals('@sso_user:matrix.org'));
       expect(service.accessToken, equals('sso_access_token_123'));
       expect(service.deviceId, equals('SSO_DEV_1'));
+    });
+
+    test('uploadKeys publishes real base64 Ed25519 and Curve25519 keys', () async {
+      final requests = <http.Request>[];
+      final service = MatrixService(
+        dbService: dbService,
+        deviceKeyStore: InMemoryDeviceKeyStore(),
+        client: MockClient((request) async {
+          requests.add(request);
+          if (request.url.path.endsWith('/login')) {
+            return http.Response(
+              '{"access_token":"token","user_id":"@alice:example.org","device_id":"DEV123"}',
+              200,
+            );
+          }
+          if (request.url.path.endsWith('/keys/upload')) {
+            return http.Response('{"one_time_key_counts":{}}', 200);
+          }
+          if (request.url.path.endsWith('/sync')) {
+            return http.Response('{"next_batch":"s1","rooms":{"join":{}}}', 200);
+          }
+          return http.Response('{}', 404);
+        }),
+      );
+      await service.login('@alice:example.org', 'password', homeserverUrl: 'https://example.org');
+      final upload = requests.firstWhere((r) => r.url.path.endsWith('/keys/upload'));
+      final body = jsonDecode(upload.body) as Map<String, dynamic>;
+      expect(body['device_keys']['keys']['ed25519:${service.deviceId}'], isNotEmpty);
+      expect(body['device_keys']['keys']['curve25519:${service.deviceId}'], isNotEmpty);
+      expect(body['device_keys']['algorithms'], contains('m.olm.v1.curve25519-aes-sha2'));
+      expect(body['device_keys']['signatures'], isNotNull);
+      expect(body['device_keys']['signatures'][service.username], isNotEmpty);
+      expect(body['device_keys']['signatures'][service.username]['ed25519:${service.deviceId}'], isNotEmpty);
+      expect(service.deviceKeys, isNotNull);
+      expect(body['device_keys']['keys']['ed25519:${service.deviceId}'], equals(service.deviceKeys!.ed25519PublicKey));
+      expect(body['device_keys']['keys']['curve25519:${service.deviceId}'], equals(service.deviceKeys!.curve25519PublicKey));
     });
   });
 }
