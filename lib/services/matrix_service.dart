@@ -85,28 +85,53 @@ class MatrixService extends ChangeNotifier {
     return cleaned;
   }
 
+  /// Resolves homeserver domain or URL via well-known lookup.
+  Future<String> resolveHomeserver(String domainOrUrl) => discoverHomeserver(domainOrUrl);
+
+  /// Pure parser extracting the domain (and optional port) from a Matrix user ID,
+  /// URL, host:port string, or bare domain.
+  ///
+  /// Returns null for bare usernames (e.g. 'alice') or empty strings.
+  String? parseHomeserverDomain(String userIdOrHomeserver) {
+    final trimmed = userIdOrHomeserver.trim();
+    if (trimmed.isEmpty) return null;
+
+    if (trimmed.startsWith('@') && trimmed.contains(':')) {
+      final colonIndex = trimmed.indexOf(':');
+      final domain = trimmed.substring(colonIndex + 1).trim();
+      return domain.isEmpty ? null : domain;
+    } else if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      final uri = Uri.tryParse(trimmed);
+      if (uri == null || uri.host.isEmpty) return null;
+      return uri.hasPort ? '${uri.host}:${uri.port}' : uri.host;
+    } else if (trimmed.contains(':') && !trimmed.contains('/')) {
+      final parts = trimmed.split(':');
+      if (parts.length == 2 && int.tryParse(parts[1]) == null) {
+        final domain = parts[1].trim();
+        return domain.isEmpty ? null : domain;
+      } else {
+        return trimmed;
+      }
+    } else if (trimmed.contains('.')) {
+      var domain = trimmed;
+      while (domain.endsWith('/')) {
+        domain = domain.substring(0, domain.length - 1);
+      }
+      domain = domain.trim();
+      return domain.isEmpty ? null : domain;
+    } else {
+      return null;
+    }
+  }
+
   /// Extracts the homeserver domain or host:port from a Matrix user ID (e.g. `@alice:matrix.org` -> `matrix.org`),
-  /// and resolves it via `discoverHomeserver`.
+  /// and resolves it via `resolveHomeserver`.
   Future<String> parseHomeserverFromUserId(String userIdOrHomeserver) async {
     final trimmed = userIdOrHomeserver.trim();
     if (trimmed.isEmpty) return _homeserver;
-
-    if (trimmed.contains(':')) {
-      final parts = trimmed.split(':');
-      if (trimmed.startsWith('@') && parts.length >= 2) {
-        // e.g. @alice:example.com or @alice:example.com:8448
-        final domainPart = parts.sublist(1).join(':');
-        return await discoverHomeserver(domainPart);
-      } else if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
-        // Could be e.g. matrix.org:8448 or bob:matrix.org
-        if (parts.length == 2 && !parts[1].contains('/')) {
-          if (parts[0].isNotEmpty && !parts[0].contains('.')) {
-            return await discoverHomeserver(parts[1]);
-          }
-        }
-      }
-    }
-    return await discoverHomeserver(trimmed);
+    final domain = parseHomeserverDomain(trimmed) ?? trimmed;
+    if (domain.isEmpty) return _homeserver;
+    return await resolveHomeserver(domain);
   }
 
   Future<void> loadSession() async {

@@ -54,11 +54,39 @@ void main() {
       expect(reconstructed.fingerprint, equals('AAAA BBBB CCCC DDDD'));
     });
 
-    test('parseHomeserverFromUserId extracts server domain and discovers base url', () async {
-      final hs = await matrixService.parseHomeserverFromUserId('@bob:matrix.org');
-      expect(hs, equals('https://matrix.org'));
-      final hsWithPort = await matrixService.parseHomeserverFromUserId('@alice:synapse.local:8448');
-      expect(hsWithPort, equals('https://synapse.local:8448'));
+    test('parseHomeserverDomain extracts domain and host:port purely', () {
+      expect(matrixService.parseHomeserverDomain('@alice:synapse.local:8448'), 'synapse.local:8448');
+      expect(matrixService.parseHomeserverDomain('https://synapse.local:8448'), 'synapse.local:8448');
+      expect(matrixService.parseHomeserverDomain('alice'), isNull);
+      expect(matrixService.parseHomeserverDomain('matrix.org'), 'matrix.org');
+      expect(matrixService.parseHomeserverDomain('bob:matrix.org'), 'matrix.org');
+      expect(matrixService.parseHomeserverDomain('synapse.local:8448'), 'synapse.local:8448');
+    });
+
+    test('resolveHomeserver and parseHomeserverFromUserId discover base url via MockClient', () async {
+      final mockClient = MockClient((request) async {
+        if (request.url.path == '/.well-known/matrix/client') {
+          return http.Response(
+            jsonEncode({
+              'm.homeserver': {'base_url': 'https://synapse.example.com'}
+            }),
+            200,
+          );
+        }
+        return http.Response('Not Found', 404);
+      });
+
+      final service = MatrixService(
+        dbService: dbService,
+        client: mockClient,
+        deviceKeyStore: InMemoryDeviceKeyStore(),
+      );
+
+      final resolved = await service.resolveHomeserver('example.com');
+      expect(resolved, equals('https://synapse.example.com'));
+
+      final parsed = await service.parseHomeserverFromUserId('@bob:example.com');
+      expect(parsed, equals('https://synapse.example.com'));
     });
 
     test('formatFingerprint groups key into 4-character uppercase chunks', () {
