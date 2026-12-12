@@ -7,6 +7,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:carpool_coordinator/models/models.dart';
 import 'package:carpool_coordinator/services/database_service.dart';
 import 'package:carpool_coordinator/services/matrix_service.dart';
+import 'dart:typed_data';
+import 'package:carpool_coordinator/services/matrix_ssss.dart';
+import 'package:carpool_coordinator/services/matrix_device_keys.dart';
+
 import 'support/in_memory_device_key_store.dart';
 
 void main() {
@@ -326,6 +330,208 @@ void main() {
       expect(service.deviceKeys, isNotNull);
       expect(body['device_keys']['keys']['ed25519:${service.deviceId}'], equals(service.deviceKeys!.ed25519PublicKey));
       expect(body['device_keys']['keys']['curve25519:${service.deviceId}'], equals(service.deviceKeys!.curve25519PublicKey));
+    });
+
+    group('SSSS & Cross-Signing Tests', () {
+      late MockClient mockClient;
+      final List<http.Request> signatureUploads = [];
+      late http.Client Function(bool failUpload) createClient;
+
+      setUp(() {
+        signatureUploads.clear();
+        createClient = (bool failUpload) => MockClient((request) async {
+          final path = request.url.path;
+          
+          if (path.endsWith('/login')) {
+            return http.Response(
+              '{"access_token":"token","user_id":"@alice:example.org","device_id":"DEV123"}',
+              200,
+            );
+          }
+          if (path.endsWith('/keys/upload')) {
+            return http.Response('{"one_time_key_counts":{}}', 200);
+          }
+          if (path.endsWith('/devices')) {
+            return http.Response('{"devices":[{"device_id":"DEV123","display_name":"Test"}]}', 200);
+          }
+          if (path.endsWith('/sync')) {
+            return http.Response('{"next_batch":"s1","rooms":{"join":{}}}', 200);
+          }
+          if (path.endsWith('/account_data/m.secret_storage.default_key')) {
+            return http.Response('{"key":"key1"}', 200);
+          }
+          if (path.endsWith('/account_data/m.secret_storage.key.key1')) {
+            return http.Response('''{
+              "passphrase": {
+                "algorithm": "m.pbkdf2",
+                "iterations": 1000,
+                "salt": "salt"
+              },
+              "iv": "AQEBAQEBAQEBAQEBAQEBAQ==",
+              "mac": "VOscaA2zs/HuoL+FokaSm360LxPQz2XY6IAl/9v2eNI=",
+              "algorithm": "m.secret_storage.v1.aes-hmac-sha2"
+            }''', 200);
+          }
+          if (path.endsWith('/account_data/m.cross_signing.self_signing')) {
+            return http.Response('''{
+              "encrypted": {
+                "key1": {
+                  "iv": "AQEBAQEBAQEBAQEBAQEBAQ==",
+                  "ciphertext": "AxbhIDzEkfxy/7zxylFvts63jsM66a+wMZQ/Z3VdyQbpxs6BlwtwWZmv3g==",
+                  "mac": "fcNSlDcG6e/UrYHc0zg58CPlF+X+Uus8Ih5qv5Tg+eM="
+                }
+              }
+            }''', 200);
+          }
+          if (path.endsWith('/keys/query')) {
+            return http.Response('''{
+              "device_keys": {
+                "@alice:example.org": {
+                  "DEV123": {
+                    "algorithms": ["m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2"],
+                    "device_id": "DEV123",
+                    "keys": {
+                      "curve25519:DEV123": "dummyCurve",
+                      "ed25519:DEV123": "dummyEd"
+                    },
+                    "signatures": {
+                      "@alice:example.org": {
+                        "ed25519:DEV123": "dummySig"
+                      }
+                    },
+                    "user_id": "@alice:example.org"
+                  }
+                }
+              },
+              "master_keys": {
+                "@alice:example.org": {
+                  "user_id": "@alice:example.org",
+                  "usage": ["master"],
+                  "keys": {
+                    "ed25519:uvxxvq06xeS2PpyCFu5xo0quxlci7tvKcotOmzzM45Y": "uvxxvq06xeS2PpyCFu5xo0quxlci7tvKcotOmzzM45Y"
+                  },
+                  "signatures": {
+                    "@alice:example.org": {
+                      "ed25519:dummyMaster": "dummySig"
+                    }
+                  }
+                }
+              }
+            }''', 200);
+          }
+          if (path.endsWith('/keys/signatures/upload')) {
+            signatureUploads.add(request);
+            if (failUpload) {
+              return http.Response('{"failures":{"@alice:example.org":{"DEV123":400}}}', 200);
+            }
+            return http.Response('{"failures":{}}', 200);
+          }
+          return http.Response('{}', 404);
+        });
+        mockClient = createClient(false) as MockClient;
+      });
+
+      test('verifies with a recovery key and uploads a self-signature', () async {
+        final service = MatrixService(
+          dbService: dbService,
+          client: mockClient,
+          deviceKeyStore: InMemoryDeviceKeyStore(),
+        );
+        await service.login('@alice:example.org', 'password', homeserverUrl: 'https://example.org');
+
+        final result = await service.verifyCurrentDeviceWithSecurityKey('EsTu EPc4 tb4X tiGz 7HGB EZpP oEQq nj6b TdrY FrLj xhbC BGpQ');
+        expect(result, isTrue);
+        expect(service.isCurrentDeviceVerified, isTrue);
+        expect(signatureUploads, hasLength(1));
+
+        final body = jsonDecode(signatureUploads.first.body);
+        final aliceSigs = body['@alice:example.org'];
+        expect(aliceSigs['DEV123']['signatures']['@alice:example.org']['ed25519:A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg'], isNotNull);
+        expect(aliceSigs['uvxxvq06xeS2PpyCFu5xo0quxlci7tvKcotOmzzM45Y']['signatures']['@alice:example.org']['ed25519:DEV123'], isNotNull);
+      });
+
+      test('verifies with a recovery passphrase', () async {
+        final service = MatrixService(
+          dbService: dbService,
+          client: mockClient,
+          deviceKeyStore: InMemoryDeviceKeyStore(),
+        );
+        await service.login('@alice:example.org', 'password', homeserverUrl: 'https://example.org');
+
+        final result = await service.verifyCurrentDeviceWithSecurityKey('password');
+        expect(result, isTrue);
+        expect(service.isCurrentDeviceVerified, isTrue);
+        expect(signatureUploads, hasLength(1));
+      });
+
+      test('rejects a malformed key without uploading or persisting Verified', () async {
+        final service = MatrixService(
+          dbService: dbService,
+          client: mockClient,
+          deviceKeyStore: InMemoryDeviceKeyStore(),
+        );
+        await service.login('@alice:example.org', 'password', homeserverUrl: 'https://example.org');
+
+        await expectLater(service.verifyCurrentDeviceWithSecurityKey('EsSz ... pUY2'), throwsFormatException);
+        expect(service.isCurrentDeviceVerified, isFalse);
+        expect(signatureUploads, isEmpty);
+      });
+
+      test('rejects a valid-format but wrong key', () async {
+        final service = MatrixService(
+          dbService: dbService,
+          client: mockClient,
+          deviceKeyStore: InMemoryDeviceKeyStore(),
+        );
+        await service.login('@alice:example.org', 'password', homeserverUrl: 'https://example.org');
+
+        final wrongKey = MatrixRecoveryKey.encode(Uint8List(32));
+        await expectLater(service.verifyCurrentDeviceWithSecurityKey(wrongKey), throwsFormatException);
+        expect(service.isCurrentDeviceVerified, isFalse);
+        expect(signatureUploads, isEmpty);
+      });
+
+      test('reports a missing default key', () async {
+        final emptyAccountDataClient = MockClient((request) async {
+          if (request.url.path.endsWith('/login')) {
+            return http.Response(
+              '{"access_token":"token","user_id":"@alice:example.org","device_id":"DEV123"}',
+              200,
+            );
+          }
+          if (request.url.path.endsWith('/account_data/m.secret_storage.default_key')) {
+            return http.Response('{}', 404);
+          }
+          return http.Response('{}', 200);
+        });
+
+        final service = MatrixService(
+          dbService: dbService,
+          client: emptyAccountDataClient,
+          deviceKeyStore: InMemoryDeviceKeyStore(),
+        );
+        await service.login('@alice:example.org', 'password', homeserverUrl: 'https://example.org');
+
+        await expectLater(
+          () => service.verifyCurrentDeviceWithSecurityKey('password'),
+          throwsA(isA<MatrixSsssNotConfiguredException>()),
+        );
+      });
+
+      test('does not mark verified when signature upload fails', () async {
+        final service = MatrixService(
+          dbService: dbService,
+          client: createClient(true) as MockClient,
+          deviceKeyStore: InMemoryDeviceKeyStore(),
+        );
+        await service.login('@alice:example.org', 'password', homeserverUrl: 'https://example.org');
+
+        await expectLater(
+          () => service.verifyCurrentDeviceWithSecurityKey('password'),
+          throwsException,
+        );
+        expect(service.isCurrentDeviceVerified, isFalse);
+      });
     });
   });
 }

@@ -2,6 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:cryptography/cryptography.dart';
+import 'dart:typed_data';
+import 'matrix_ssss.dart';
+
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'database_service.dart';
@@ -392,20 +396,51 @@ class MatrixService extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Verifies current device using a Matrix Base58 Security Key or Recovery Passphrase.
-  Future<bool> verifyCurrentDeviceWithSecurityKey(String securityKeyOrPassphrase) async {
-    final cleaned = securityKeyOrPassphrase.replaceAll(' ', '').trim();
-    if (cleaned.isEmpty) {
-      throw Exception('Security Key or Passphrase cannot be empty');
+
+  Future<SecretStorageKeyDescription> fetchSecretStorageKey() async {
+    if (!_isLoggedIn) throw StateError('Not logged in');
+
+    final encodedUser = Uri.encodeComponent(_username);
+    final defUri = Uri.parse('$_homeserver/_matrix/client/v3/user/$encodedUser/account_data/m.secret_storage.default_key');
+    
+    final defRes = await _client.get(defUri, headers: {'Authorization': 'Bearer $_accessToken'});
+    if (defRes.statusCode != 200) {
+      throw MatrixSsssNotConfiguredException('No default secret storage key configured');
+    }
+    
+    final defData = jsonDecode(defRes.body);
+    final keyId = defData['key'] as String?;
+    if (keyId == null) {
+      throw MatrixSsssNotConfiguredException('Default key ID missing');
     }
 
-    if (cleaned.length < 6) {
-      throw Exception('Invalid Security Key or Passphrase format');
+    final keyUri = Uri.parse('$_homeserver/_matrix/client/v3/user/$encodedUser/account_data/m.secret_storage.key.$keyId');
+    final keyRes = await _client.get(keyUri, headers: {'Authorization': 'Bearer $_accessToken'});
+    if (keyRes.statusCode != 200) {
+      throw Exception('Failed to fetch secret storage key description');
+    }
+
+    final keyData = jsonDecode(keyRes.body) as Map<String, dynamic>;
+    if (keyData['algorithm'] != 'm.secret_storage.v1.aes-hmac-sha2') {
+      throw Exception('Unsupported secret storage algorithm');
+    }
+
+    return SecretStorageKeyDescription.fromJson(keyId, keyData);
+  }
+
+  /// Verifies current device using a Matrix Base58 Security Key or Recovery Passphrase.
+  Future<bool> verifyCurrentDeviceWithSecurityKey(String securityKeyOrPassphrase) async {
+    final cleaned = securityKeyOrPassphrase.trim();
+    if (cleaned.isEmpty) {
+      throw Exception('Security Key or Passphrase cannot be empty');
     }
 
     final prefs = await SharedPreferences.getInstance();
 
     if (_isOffline) {
+      if (cleaned.length < 6) {
+        throw Exception('Invalid Security Key or Passphrase format');
+      }
       _isCurrentDeviceVerified = true;
       await prefs.setString('matrix_device_status_$_deviceId', 'Verified');
       _devices = _devices.map((d) {
@@ -418,28 +453,118 @@ class MatrixService extends ChangeNotifier {
       return true;
     }
 
+    if (!_isLoggedIn) throw StateError('Not logged in');
+
+    final description = await fetchSecretStorageKey();
+    
+    Uint8List keyBytes;
+    final isRecoveryKey = MatrixRecoveryKey.looksLike(cleaned);
+    
     try {
-      final sigUri = Uri.parse('$_homeserver/_matrix/client/v3/keys/signatures/upload');
-      await _client.post(
-        sigUri,
-        headers: {
-          'Authorization': 'Bearer $_accessToken',
-          'Content-Type': 'application/json',
-        },
-        body: jsonEncode({
-          _username: {
-            _deviceId: {
-              'signatures': {
-                _username: {
-                  'ed25519:self_signing': 'sig_${cleaned.substring(0, cleaned.length >= 16 ? 16 : cleaned.length)}',
-                }
-              }
-            }
-          }
-        }),
-      );
+      if (isRecoveryKey) {
+        keyBytes = MatrixRecoveryKey.decode(cleaned);
+        if (!await MatrixSecretStorage.checkKey(keyBytes, description)) {
+          throw const FormatException('Wrong security key');
+        }
+      } else {
+        if (description.passphrase == null) {
+          throw const FormatException('This key does not use a passphrase');
+        }
+        keyBytes = await MatrixSecretStorage.deriveKeyFromPassphrase(cleaned, description.passphrase!);
+        if (!await MatrixSecretStorage.checkKey(keyBytes, description)) {
+          throw const FormatException('Wrong passphrase');
+        }
+      }
     } catch (e) {
-      debugPrint('Signatures upload fallback: $e');
+      if (isRecoveryKey && description.passphrase != null) {
+        keyBytes = await MatrixSecretStorage.deriveKeyFromPassphrase(cleaned, description.passphrase!);
+        if (!await MatrixSecretStorage.checkKey(keyBytes, description)) {
+          throw const FormatException('Wrong security key or passphrase');
+        }
+      } else {
+        throw const FormatException('Wrong security key or passphrase');
+      }
+    }
+
+    final encodedUser = Uri.encodeComponent(_username);
+    final csUri = Uri.parse('$_homeserver/_matrix/client/v3/user/$encodedUser/account_data/m.cross_signing.self_signing');
+    final csRes = await _client.get(csUri, headers: {'Authorization': 'Bearer $_accessToken'});
+    if (csRes.statusCode != 200) {
+      throw Exception('Failed to fetch self-signing key');
+    }
+    final csData = jsonDecode(csRes.body);
+    final payload = csData['encrypted']?[description.keyId] as Map<String, dynamic>?;
+    if (payload == null) {
+      throw const FormatException('Missing encrypted self-signing key');
+    }
+
+    final decryptedBase64 = await MatrixSecretStorage.decrypt(keyBytes, 'm.cross_signing.self_signing', payload);
+    final decryptedSeed = decodeBase64Unpadded(decryptedBase64);
+
+    if (_deviceKeys == null) {
+      _deviceKeys = await MatrixDeviceKeys.loadOrCreate(
+        userId: _username,
+        deviceId: _deviceId,
+        store: _deviceKeyStore,
+      );
+    }
+    
+    final keysQuery = await queryKeys([_username]);
+    final deviceKeyObj = keysQuery['device_keys']?[_username]?[_deviceId] as Map<String, dynamic>?;
+    final masterKeyObj = keysQuery['master_keys']?[_username] as Map<String, dynamic>?;
+
+    if (deviceKeyObj == null || masterKeyObj == null) {
+      throw Exception('Could not retrieve device or master key');
+    }
+
+    final sskKeyPair = await Ed25519().newKeyPairFromSeed(decryptedSeed);
+    final sskPubKey = await sskKeyPair.extractPublicKey();
+    final sskPublicKeyBase64 = encodeBase64Unpadded(sskPubKey.bytes);
+
+    final signedDevice = Map<String, dynamic>.from(deviceKeyObj);
+    final signedDeviceWithSelf = await signJson(
+      signedDevice,
+      seed: decryptedSeed,
+      userId: _username,
+      keyId: sskPublicKeyBase64,
+    );
+
+    String masterPublicKey = '';
+    final mkKeys = masterKeyObj['keys'] as Map<String, dynamic>? ?? {};
+    for (final entry in mkKeys.entries) {
+      if (entry.key.startsWith('ed25519:')) {
+        masterPublicKey = entry.value;
+        break;
+      }
+    }
+    if (masterPublicKey.isEmpty) {
+      throw Exception('Master key public key not found');
+    }
+
+    final signedMasterWithDevice = await _deviceKeys!.sign(Map<String, dynamic>.from(masterKeyObj));
+
+    final sigUri = Uri.parse('$_homeserver/_matrix/client/v3/keys/signatures/upload');
+    final sigRes = await _client.post(
+      sigUri,
+      headers: {
+        'Authorization': 'Bearer $_accessToken',
+        'Content-Type': 'application/json',
+      },
+      body: jsonEncode({
+        _username: {
+          _deviceId: signedDeviceWithSelf,
+          masterPublicKey: signedMasterWithDevice,
+        }
+      }),
+    );
+
+    if (sigRes.statusCode != 200) {
+      throw Exception('Signature upload failed');
+    }
+    final sigData = jsonDecode(sigRes.body);
+    final failures = sigData['failures'] as Map<String, dynamic>? ?? {};
+    if (failures.isNotEmpty) {
+      throw Exception('Failed to upload some signatures: $failures');
     }
 
     _isCurrentDeviceVerified = true;
@@ -453,6 +578,7 @@ class MatrixService extends ChangeNotifier {
     notifyListeners();
     return true;
   }
+
 
   Future<void> renameDevice(String targetDeviceId, String newDisplayName) async {
     final trimmedName = newDisplayName.trim();
