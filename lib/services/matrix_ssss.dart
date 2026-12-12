@@ -161,7 +161,7 @@ class SecretStoragePassphrase {
     required this.algorithm,
     required this.iterations,
     required this.salt,
-    required this.bits,
+    this.bits = 256,
   });
 }
 
@@ -225,7 +225,7 @@ class SecretStorageKeyDescription {
       final passphraseAlgorithm = map['algorithm'];
       final iterations = map['iterations'];
       final salt = map['salt'];
-      final bits = map['bits'];
+      final bits = map['bits'] ?? 256;
       if (passphraseAlgorithm is! String ||
           iterations is! int ||
           salt is! String ||

@@ -52,6 +52,19 @@ void main() {
         isFalse);
   });
 
+  test('defaults passphrase bits to 256 when omitted from key description', () {
+    final description = SecretStorageKeyDescription.fromJson('key1', {
+      'algorithm': 'm.secret_storage.v1.aes-hmac-sha2',
+      'passphrase': {
+        'algorithm': 'm.pbkdf2',
+        'iterations': 500000,
+        'salt': 'salt',
+      },
+    });
+    expect(description.passphrase, isNotNull);
+    expect(description.passphrase!.bits, 256);
+  });
+
   test('derives a passphrase key with PBKDF2-HMAC-SHA512', () async {
     await expectLater(
       MatrixSecretStorage.deriveKeyFromPassphrase(
