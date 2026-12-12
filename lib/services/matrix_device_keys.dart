@@ -252,4 +252,13 @@ class MatrixDeviceKeys {
     }
     return bytes;
   }
+
+  /// Deletes persisted keys for the given [deviceId] from [store].
+  static Future<void> deleteKeys({
+    required String deviceId,
+    required DeviceKeyStore store,
+  }) async {
+    await store.delete('matrix_ed25519_seed_$deviceId');
+    await store.delete('matrix_curve25519_private_$deviceId');
+  }
 }

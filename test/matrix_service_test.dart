@@ -89,9 +89,9 @@ void main() {
       expect(parsed, equals('https://synapse.example.com'));
     });
 
-    test('formatFingerprint groups key into 4-character uppercase chunks', () {
-      final formatted = matrixService.formatFingerprint('abcdefghijklmnop12345678');
-      expect(formatted, equals('ABCD EFGH IJKL MNOP 1234 5678'));
+    test('formatFingerprint groups key into 4-character chunks preserving case and symbols', () {
+      final formatted = matrixService.formatFingerprint('A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg');
+      expect(formatted, equals('A6EH v/PO EL4d cN0Y 50vA mWfk 1jCb pQ1f HdyG ZBJV Mbg'));
     });
 
     test('verifyCurrentDeviceWithSecurityKey marks current device verified with valid key', () async {
@@ -511,10 +511,12 @@ void main() {
     group('SSSS & Cross-Signing Tests', () {
       late MockClient mockClient;
       final List<http.Request> signatureUploads = [];
+      Map<String, dynamic>? uploadedDeviceKeys;
       late http.Client Function(bool failUpload) createClient;
 
       setUp(() {
         signatureUploads.clear();
+        uploadedDeviceKeys = null;
         createClient = (bool failUpload) => MockClient((request) async {
           final path = request.url.path;
           
@@ -525,6 +527,10 @@ void main() {
             );
           }
           if (path.endsWith('/keys/upload')) {
+            final body = jsonDecode(request.body);
+            if (body['device_keys'] != null) {
+              uploadedDeviceKeys = body['device_keys'] as Map<String, dynamic>;
+            }
             return http.Response('{"one_time_key_counts":{}}', 200);
           }
           if (path.endsWith('/devices')) {
@@ -560,10 +566,10 @@ void main() {
             }''', 200);
           }
           if (path.endsWith('/keys/query')) {
-            return http.Response('''{
+            return http.Response(jsonEncode({
               "device_keys": {
                 "@alice:example.org": {
-                  "DEV123": {
+                  "DEV123": uploadedDeviceKeys ?? {
                     "algorithms": ["m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2"],
                     "device_id": "DEV123",
                     "keys": {
@@ -593,7 +599,7 @@ void main() {
                   }
                 }
               }
-            }''', 200);
+            }), 200);
           }
           if (path.endsWith('/keys/signatures/upload')) {
             signatureUploads.add(request);
@@ -755,6 +761,164 @@ void main() {
         );
         expect(service.isCurrentDeviceVerified, isFalse);
       });
+    });
+  });
+
+  group('New Security & Lifecycle Tests', () {
+    late DatabaseService dbService;
+
+    setUp(() async {
+      SharedPreferences.setMockInitialValues({});
+      dbService = DatabaseService();
+      await dbService.initDatabase(inMemoryPath: inMemoryDatabasePath);
+    });
+
+    test('Mismatched keys throw FormatException and leave device unverified', () async {
+      final mockStore = InMemoryDeviceKeyStore();
+      final matrixService = MatrixService(
+        dbService: dbService,
+        deviceKeyStore: mockStore,
+        client: MockClient((request) async {
+          final path = request.url.path;
+          if (path.endsWith('/login')) {
+            return http.Response('{"access_token":"token","user_id":"@alice:example.org","device_id":"DEV123"}', 200);
+          }
+          if (path.endsWith('/account_data/m.secret_storage.default_key')) {
+            return http.Response('{"key":"key1"}', 200);
+          }
+          if (path.endsWith('/account_data/m.secret_storage.key.key1')) {
+            return http.Response('''{
+              "passphrase": {
+                "algorithm": "m.pbkdf2",
+                "iterations": 1000,
+                "salt": "salt"
+              },
+              "iv": "AQEBAQEBAQEBAQEBAQEBAQ==",
+              "mac": "VOscaA2zs/HuoL+FokaSm360LxPQz2XY6IAl/9v2eNI=",
+              "algorithm": "m.secret_storage.v1.aes-hmac-sha2"
+            }''', 200);
+          }
+          if (path.endsWith('/account_data/m.cross_signing.self_signing')) {
+            return http.Response('''{
+              "encrypted": {
+                "key1": {
+                  "iv": "AQEBAQEBAQEBAQEBAQEBAQ==",
+                  "ciphertext": "AxbhIDzEkfxy/7zxylFvts63jsM66a+wMZQ/Z3VdyQbpxs6BlwtwWZmv3g==",
+                  "mac": "fcNSlDcG6e/UrYHc0zg58CPlF+X+Uus8Ih5qv5Tg+eM="
+                }
+              }
+            }''', 200);
+          }
+          if (path.endsWith('/keys/query')) {
+            return http.Response('''{
+              "device_keys": {
+                "@alice:example.org": {
+                  "DEV123": {
+                    "user_id": "@alice:example.org",
+                    "device_id": "DEV123",
+                    "keys": {
+                      "curve25519:DEV123": "wrongCurve",
+                      "ed25519:DEV123": "wrongEd"
+                    }
+                  }
+                }
+              },
+              "master_keys": {
+                "@alice:example.org": {
+                  "keys": {
+                    "ed25519:master": "masterPubKey"
+                  }
+                }
+              }
+            }''', 200);
+          }
+          return http.Response('{}', 404);
+        }),
+      );
+      
+      await matrixService.login('@alice:example.org', 'password', homeserverUrl: 'https://example.org');
+      
+      await expectLater(
+        () => matrixService.verifyCurrentDeviceWithSecurityKey('password'),
+        throwsFormatException,
+      );
+      expect(matrixService.isCurrentDeviceVerified, isFalse);
+    });
+
+    test('HTTP 500 on secret_storage.default_key throws generic Exception', () async {
+      final matrixService = MatrixService(
+        dbService: dbService,
+        client: MockClient((request) async {
+          if (request.url.path.endsWith('/login')) {
+             return http.Response('{"access_token":"token","user_id":"@alice:example.org","device_id":"DEV123"}', 200);
+          }
+          if (request.url.path.endsWith('m.secret_storage.default_key')) {
+             return http.Response('Internal Server Error', 500);
+          }
+          return http.Response('{}', 404);
+        }),
+      );
+      
+      await matrixService.login('@alice:example.org', 'password', homeserverUrl: 'https://example.org');
+      
+      await expectLater(
+        () => matrixService.fetchSecretStorageKey(),
+        throwsA(isA<Exception>().having((e) => e is MatrixSsssNotConfiguredException, 'is MatrixSsssNotConfiguredException', isFalse)),
+      );
+    });
+
+    test('logout() clears keys and unverifies device', () async {
+      final mockStore = InMemoryDeviceKeyStore();
+      final matrixService = MatrixService(dbService: dbService, deviceKeyStore: mockStore);
+      matrixService.toggleOfflineMode(true);
+      await matrixService.login('alice', 'password');
+      
+      await mockStore.write('matrix_ed25519_seed_OFFLINE_DEVICE_1', 'dummy');
+      await mockStore.write('matrix_curve25519_private_OFFLINE_DEVICE_1', 'dummy2');
+      
+      await matrixService.verifyCurrentDeviceWithSecurityKey('Es123456');
+      expect(matrixService.isCurrentDeviceVerified, isTrue);
+      
+      await matrixService.logout();
+      expect(matrixService.isCurrentDeviceVerified, isFalse);
+      
+      final k1 = await mockStore.read('matrix_ed25519_seed_OFFLINE_DEVICE_1');
+      final k2 = await mockStore.read('matrix_curve25519_private_OFFLINE_DEVICE_1');
+      expect(k1, isNull);
+      expect(k2, isNull);
+      
+      await matrixService.login('alice', 'password');
+      expect(matrixService.isCurrentDeviceVerified, isFalse);
+    });
+
+    test('deleteDevice() clears keys and unverifies device if current', () async {
+      final mockStore = InMemoryDeviceKeyStore();
+      final matrixService = MatrixService(dbService: dbService, deviceKeyStore: mockStore);
+      matrixService.toggleOfflineMode(true);
+      await matrixService.login('alice', 'password');
+      
+      await mockStore.write('matrix_ed25519_seed_OFFLINE_DEVICE_1', 'dummy');
+      
+      await matrixService.verifyCurrentDeviceWithSecurityKey('Es123456');
+      
+      await matrixService.deleteDevice('OFFLINE_DEVICE_1');
+      expect(matrixService.isCurrentDeviceVerified, isFalse);
+      expect(await mockStore.read('matrix_ed25519_seed_OFFLINE_DEVICE_1'), isNull);
+    });
+
+    test('loadSession restores isCurrentDeviceVerified == true', () async {
+      SharedPreferences.setMockInitialValues({
+        'matrix_access_token': 'token',
+        'matrix_username': 'alice',
+        'matrix_homeserver': 'https://matrix.org',
+        'matrix_device_id': 'DEV_123',
+        'matrix_device_status_DEV_123': 'Verified',
+      });
+      final matrixService = MatrixService(dbService: dbService);
+      await matrixService.loadSession();
+      
+      expect(matrixService.isLoggedIn, isTrue);
+      expect(matrixService.isCurrentDeviceVerified, isTrue);
     });
   });
 }

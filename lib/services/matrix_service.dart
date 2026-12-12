@@ -143,6 +143,12 @@ class MatrixService extends ChangeNotifier {
     _syncToken = prefs.getString('matrix_sync_token') ?? '';
     _isLoggedIn = _accessToken.isNotEmpty && _username.isNotEmpty;
 
+    if (_isLoggedIn && _deviceId.isNotEmpty) {
+      _isCurrentDeviceVerified = (prefs.getString('matrix_device_status_$_deviceId') == 'Verified');
+    } else {
+      _isCurrentDeviceVerified = false;
+    }
+
     if (_isLoggedIn && !_isOffline) {
       unawaited(fetchDevices());
       unawaited(syncJoinedRooms());
@@ -317,10 +323,9 @@ class MatrixService extends ChangeNotifier {
 
   // --- Device Management & Verification ---
 
-  /// Formats an Ed25519 public key or fingerprint into standard 4-character uppercase blocks.
-  /// e.g. "abcdefghijklmnop12345678" -> "ABCD EFGH IJKL MNOP 1234 5678"
+  /// Formats an Ed25519 public key or fingerprint into standard 4-character blocks.
   String formatFingerprint(String ed25519Key) {
-    final cleaned = ed25519Key.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '').toUpperCase();
+    final cleaned = ed25519Key.replaceAll(RegExp(r'[^A-Za-z0-9+/]'), '');
     if (cleaned.isEmpty) return '';
     final chunks = <String>[];
     for (int i = 0; i < cleaned.length; i += 4) {
@@ -394,8 +399,7 @@ class MatrixService extends ChangeNotifier {
           final devId = devMap['device_id'] as String;
           final isCurr = (devId == _deviceId);
 
-          final savedStatus = prefs.getString('matrix_device_status_$devId') ??
-              (isCurr ? 'Unverified' : 'Unverified');
+          final savedStatus = prefs.getString('matrix_device_status_$devId') ?? 'Unverified';
 
           final keyMap = deviceKeys[devId] as Map<String, dynamic>?;
           final rawKey = keyMap?['keys']?['ed25519:$devId'] as String?;
@@ -430,16 +434,20 @@ class MatrixService extends ChangeNotifier {
     
     final defRes = await _client.get(defUri, headers: {'Authorization': 'Bearer $_accessToken'});
     if (defRes.statusCode != 200) {
-      throw const MatrixSsssNotConfiguredException('No default secret storage key configured');
+      if (defRes.statusCode == 404) {
+        throw const MatrixSsssNotConfiguredException('No default secret storage key configured');
+      }
+      throw Exception('Failed to fetch secret storage default key (HTTP ${defRes.statusCode})');
     }
     
     final defData = jsonDecode(defRes.body);
     final keyId = defData['key'] as String?;
-    if (keyId == null) {
+    if (keyId == null || keyId.isEmpty) {
       throw const MatrixSsssNotConfiguredException('Default key ID missing');
     }
 
-    final keyUri = Uri.parse('$_homeserver/_matrix/client/v3/user/$encodedUser/account_data/m.secret_storage.key.$keyId');
+    final encodedKeyId = Uri.encodeComponent('m.secret_storage.key.$keyId');
+    final keyUri = Uri.parse('$_homeserver/_matrix/client/v3/user/$encodedUser/account_data/$encodedKeyId');
     final keyRes = await _client.get(keyUri, headers: {'Authorization': 'Bearer $_accessToken'});
     if (keyRes.statusCode != 200) {
       throw Exception('Failed to fetch secret storage key description');
@@ -468,6 +476,7 @@ class MatrixService extends ChangeNotifier {
       }
       _isCurrentDeviceVerified = true;
       await prefs.setString('matrix_device_status_$_deviceId', 'Verified');
+      await prefs.remove('matrix_device_prev_status_$_deviceId');
       _devices = _devices.map((d) {
         if (d.deviceId == _deviceId || d.isCurrent) {
           return d.copyWith(verificationStatus: 'Verified');
@@ -492,7 +501,7 @@ class MatrixService extends ChangeNotifier {
         if (await MatrixSecretStorage.checkKey(decoded, description)) {
           resolved = decoded;
         }
-      } catch (_) {
+      } on FormatException catch (_) {
         // Fall through to try as passphrase if available
       }
 
@@ -505,7 +514,7 @@ class MatrixService extends ChangeNotifier {
           if (await MatrixSecretStorage.checkKey(derived, description)) {
             resolved = derived;
           }
-        } catch (_) {}
+        } on FormatException catch (_) {}
       }
 
       if (resolved == null) {
@@ -540,12 +549,14 @@ class MatrixService extends ChangeNotifier {
 
     final decryptedBase64 = await MatrixSecretStorage.decrypt(keyBytes, 'm.cross_signing.self_signing', payload);
     final decryptedSeed = decodeBase64Unpadded(decryptedBase64);
+    if (decryptedSeed.length != 32) throw const FormatException('Invalid self-signing key length');
 
-    _deviceKeys ??= await MatrixDeviceKeys.loadOrCreate(
+    final keys = await MatrixDeviceKeys.loadOrCreate(
       userId: _username,
       deviceId: _deviceId,
       store: _deviceKeyStore,
     );
+    _deviceKeys = keys;
     
     final keysQuery = await queryKeys([_username]);
     final deviceKeyObj = keysQuery['device_keys']?[_username]?[_deviceId] as Map<String, dynamic>?;
@@ -553,6 +564,13 @@ class MatrixService extends ChangeNotifier {
 
     if (deviceKeyObj == null || masterKeyObj == null) {
       throw Exception('Could not retrieve device or master key');
+    }
+
+    if (deviceKeyObj['user_id'] != _username ||
+        deviceKeyObj['device_id'] != _deviceId ||
+        deviceKeyObj['keys']?['ed25519:$_deviceId'] != keys.ed25519PublicKey ||
+        deviceKeyObj['keys']?['curve25519:$_deviceId'] != keys.curve25519PublicKey) {
+      throw const FormatException('Server-supplied device key does not match local device key');
     }
 
     final sskKeyPair = await Ed25519().newKeyPairFromSeed(decryptedSeed);
@@ -607,6 +625,7 @@ class MatrixService extends ChangeNotifier {
 
     _isCurrentDeviceVerified = true;
     await prefs.setString('matrix_device_status_$_deviceId', 'Verified');
+    await prefs.remove('matrix_device_prev_status_$_deviceId');
     _devices = _devices.map((d) {
       if (d.deviceId == _deviceId || d.isCurrent) {
         return d.copyWith(verificationStatus: 'Verified');
@@ -665,6 +684,8 @@ class MatrixService extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('matrix_device_status_$targetDeviceId');
     await prefs.remove('matrix_device_prev_status_$targetDeviceId');
+    
+    await MatrixDeviceKeys.deleteKeys(deviceId: targetDeviceId, store: _deviceKeyStore);
 
     if (targetDeviceId == _deviceId) {
       await logout();
@@ -745,16 +766,17 @@ class MatrixService extends ChangeNotifier {
     if (_isOffline || !_isLoggedIn) return;
 
     try {
-      _deviceKeys = await MatrixDeviceKeys.loadOrCreate(
+      final keys = await MatrixDeviceKeys.loadOrCreate(
         userId: _username,
         deviceId: _deviceId,
         store: _deviceKeyStore,
       );
+      _deviceKeys = keys;
       final signedDeviceKeys =
-          await _deviceKeys!.sign(_deviceKeys!.toDeviceKeysJson());
+          await keys.sign(keys.toDeviceKeysJson());
 
       final uri = Uri.parse('$_homeserver/_matrix/client/v3/keys/upload');
-      await _client.post(
+      final response = await _client.post(
         uri,
         headers: {
           'Content-Type': 'application/json',
@@ -764,6 +786,9 @@ class MatrixService extends ChangeNotifier {
           'device_keys': signedDeviceKeys,
         }),
       );
+      if (response.statusCode != 200) {
+        debugPrint('Matrix keys upload failed (${response.statusCode}): ${response.body}');
+      }
     } catch (e) {
       debugPrint('Error uploading device keys: $e');
     }
@@ -1430,6 +1455,7 @@ class MatrixService extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    final oldDeviceId = _deviceId;
     _isLoggedIn = false;
     _username = '';
     _accessToken = '';
@@ -1445,6 +1471,12 @@ class MatrixService extends ChangeNotifier {
     await prefs.remove('matrix_username');
     await prefs.remove('matrix_device_id');
     await prefs.remove('matrix_sync_token');
+    
+    if (oldDeviceId.isNotEmpty) {
+      await prefs.remove('matrix_device_status_$oldDeviceId');
+      await prefs.remove('matrix_device_prev_status_$oldDeviceId');
+      await MatrixDeviceKeys.deleteKeys(deviceId: oldDeviceId, store: _deviceKeyStore);
+    }
 
     notifyListeners();
   }

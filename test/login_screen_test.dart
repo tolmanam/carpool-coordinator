@@ -131,6 +131,47 @@ void main() {
       expect(find.text('GitHub'), findsOneWidget);
     });
 
+    testWidgets('entering a plain username keeps matrix.org selected and does not switch to Custom Server', (tester) async {
+      await tester.pumpWidget(createWidgetUnderTest());
+      await tester.enterText(find.widgetWithText(TextField, 'Username or Matrix ID'), 'john.doe');
+      await tester.pumpAndSettle();
+      
+      final matrixOrgChip = tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'matrix.org'));
+      expect(matrixOrgChip.selected, isTrue);
+      
+      final customChip = tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Custom Server'));
+      expect(customChip.selected, isFalse);
+      
+      expect(find.text('Homeserver URL'), findsNothing);
+    });
+
+    testWidgets('SSO button shows snackbar when unsupported', (tester) async {
+      matrixService = MatrixService(
+        dbService: dbService,
+        client: MockClient((request) async {
+          if (request.url.path.endsWith('/login')) {
+            return http.Response(
+              '{"flows":[{"type":"m.login.password"}]}',
+              200,
+            );
+          }
+          return http.Response('{}', 404);
+        }),
+      );
+      matrixService.toggleOfflineMode(false);
+
+      await tester.pumpWidget(createWidgetUnderTest());
+      await tester.pumpAndSettle();
+      
+      final ssoButton = find.text('Single Sign-On (SSO / OIDC)');
+      await tester.ensureVisible(ssoButton);
+      await tester.tap(ssoButton);
+      await tester.pumpAndSettle();
+      
+      expect(find.text('SSO is not available or supported by this homeserver.'), findsOneWidget);
+      expect(find.byType(AlertDialog), findsNothing);
+    });
+
     testWidgets('debounced custom-homeserver flow status row displays flow status', (tester) async {
       // 1. Password login available
       matrixService = MatrixService(
