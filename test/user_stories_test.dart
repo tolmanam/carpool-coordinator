@@ -553,5 +553,56 @@ void main() {
       final announcements = await dbService.getAnnouncements(scheduleId);
       expect(announcements.length, equals(10));
     });
+
+    test('rapid consecutive signups, messages, pending events, and rooms generate unique IDs', () async {
+      const scheduleId = 'sched_rapid_all_ids';
+      const eventTimestamp = 1700000000000;
+
+      await Future.wait([
+        for (int i = 0; i < 5; i++)
+          matrixService.sendSignup(
+            scheduleId,
+            'child_$i',
+            'rider',
+            'confirmed',
+            eventTimestamp,
+          ),
+        for (int i = 0; i < 5; i++)
+          matrixService.sendChatMessage(scheduleId, 'Message $i', 'Alice'),
+        for (int i = 0; i < 5; i++)
+          matrixService.sendLocation(scheduleId, 34.05, -118.24, []),
+        for (int i = 0; i < 5; i++)
+          matrixService.sendEncryptedLocation(scheduleId, 34.05, -118.24, '@driver:matrix.org', []),
+        for (int i = 0; i < 5; i++)
+          matrixService.sendCheckinEvent(scheduleId, 'child_$i', 'pickup'),
+        for (int i = 0; i < 5; i++)
+          matrixService.sendAlert(scheduleId, 'delay', 'Alert $i'),
+      ]);
+
+      final signups = await dbService.getSignups(scheduleId);
+      expect(signups.length, equals(5));
+
+      final messages = await dbService.getChatMessages(scheduleId);
+      expect(messages.length, equals(5));
+
+      final pendingEvents = await dbService.getPendingEvents();
+      expect(pendingEvents.length, equals(20));
+
+      final circleIds = await Future.wait([
+        for (int i = 0; i < 5; i++) matrixService.createCircle('Circle $i'),
+      ]);
+      expect(circleIds.toSet().length, equals(5));
+
+      final orgs = await Future.wait([
+        for (int i = 0; i < 5; i++) matrixService.createOrganization('Org $i', ''),
+      ]);
+      expect(orgs.map((o) => o.orgId).toSet().length, equals(5));
+
+      final orgCircles = await Future.wait([
+        for (int i = 0; i < 5; i++)
+          matrixService.createCircleForOrg(orgs.first.orgId, 'Org Circle $i', '123 Main St'),
+      ]);
+      expect(orgCircles.map((c) => c.circleId).toSet().length, equals(5));
+    });
   });
 }
