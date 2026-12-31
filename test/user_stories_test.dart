@@ -585,8 +585,11 @@ void main() {
       final messages = await dbService.getChatMessages(scheduleId);
       expect(messages.length, equals(5));
 
-      final pendingEvents = await dbService.getPendingEvents();
+      final pendingEvents = (await dbService.getPendingEvents())
+          .where((e) => e['schedule_id'] == scheduleId)
+          .toList();
       expect(pendingEvents.length, equals(20));
+      expect(pendingEvents.map((e) => e['id']).toSet().length, equals(20));
 
       final circleIds = await Future.wait([
         for (int i = 0; i < 5; i++) matrixService.createCircle('Circle $i'),
