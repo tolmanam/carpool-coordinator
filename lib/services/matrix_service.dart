@@ -52,6 +52,15 @@ class MatrixService extends ChangeNotifier {
   })  : _client = client ?? http.Client(),
         _deviceKeyStore = deviceKeyStore ?? FlutterSecureDeviceKeyStore();
 
+  static int _idSequence = 0;
+
+  /// Generates a unique ID using microsecond timestamp and a monotonic sequence.
+  String _nextUniqueId(String prefix, {String suffix = ''}) {
+    final ts = DateTime.now().microsecondsSinceEpoch;
+    final seq = _idSequence++;
+    return '$prefix${ts}_$seq$suffix';
+  }
+
   String _cleanUrl(String url) {
     var cleaned = url.trim();
     if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://')) {
@@ -179,7 +188,7 @@ class MatrixService extends ChangeNotifier {
 
     if (_isOffline) {
       _username = rawUser.startsWith('@') ? rawUser : '@$rawUser:${Uri.parse(_homeserver).host}';
-      _accessToken = 'syt_${_username}_offline_token_${DateTime.now().millisecondsSinceEpoch}';
+      _accessToken = _nextUniqueId('syt_${_username}_offline_token_');
       _deviceId = 'OFFLINE_DEVICE_1';
       _isLoggedIn = true;
     } else {
@@ -202,7 +211,7 @@ class MatrixService extends ChangeNotifier {
         final data = jsonDecode(response.body);
         _accessToken = data['access_token'] as String;
         _username = data['user_id'] as String;
-        _deviceId = data['device_id'] as String? ?? 'DEVICE_${DateTime.now().millisecondsSinceEpoch}';
+        _deviceId = data['device_id'] as String? ?? _nextUniqueId('DEVICE_');
         _isLoggedIn = true;
       } else {
         final errJson = jsonDecode(response.body);
@@ -280,7 +289,7 @@ class MatrixService extends ChangeNotifier {
 
     if (_isOffline) {
       _username = '@sso_user:${Uri.parse(_homeserver).host}';
-      _accessToken = 'syt_${_username}_sso_token_${DateTime.now().millisecondsSinceEpoch}';
+      _accessToken = _nextUniqueId('syt_${_username}_sso_token_');
       _deviceId = 'OFFLINE_DEVICE_SSO';
       _isLoggedIn = true;
     } else {
@@ -299,7 +308,7 @@ class MatrixService extends ChangeNotifier {
         final data = jsonDecode(response.body);
         _accessToken = data['access_token'] as String;
         _username = data['user_id'] as String;
-        _deviceId = data['device_id'] as String? ?? 'DEVICE_${DateTime.now().millisecondsSinceEpoch}';
+        _deviceId = data['device_id'] as String? ?? _nextUniqueId('DEVICE_');
         _isLoggedIn = true;
       } else {
         final errJson = jsonDecode(response.body);
@@ -886,7 +895,7 @@ class MatrixService extends ChangeNotifier {
               final content = evMap['content'] as Map<String, dynamic>? ?? {};
               if (content.containsKey('member_id')) {
                 final signup = Signup(
-                  id: evMap['event_id'] as String? ?? 'signup_${DateTime.now().millisecondsSinceEpoch}',
+                  id: evMap['event_id'] as String? ?? _nextUniqueId('signup_'),
                   scheduleId: roomId,
                   eventTimestamp: content['event_timestamp'] as int? ?? DateTime.now().millisecondsSinceEpoch,
                   memberId: content['member_id'] as String,
@@ -943,7 +952,7 @@ class MatrixService extends ChangeNotifier {
     String transferredFromDriverId = '',
   }) async {
     final signup = Signup(
-      id: 'signup_${DateTime.now().millisecondsSinceEpoch}',
+      id: _nextUniqueId('signup_'),
       scheduleId: scheduleId,
       eventTimestamp: eventTimestamp,
       memberId: memberId,
@@ -960,7 +969,7 @@ class MatrixService extends ChangeNotifier {
     await dbService.insertSignup(signup);
 
     if (!_isOffline && _isLoggedIn) {
-      final txnId = 'm${DateTime.now().millisecondsSinceEpoch}';
+      final txnId = _nextUniqueId('m');
       final uri = Uri.parse('$_homeserver/_matrix/client/v3/rooms/$scheduleId/send/org.carpool.signup/$txnId');
 
       await _client.put(
@@ -1016,7 +1025,7 @@ class MatrixService extends ChangeNotifier {
       await dbService.insertSignup(updated);
 
       if (!_isOffline && _isLoggedIn) {
-        final txnId = 'm${DateTime.now().millisecondsSinceEpoch}';
+        final txnId = _nextUniqueId('m');
         final uri = Uri.parse('$_homeserver/_matrix/client/v3/rooms/$scheduleId/send/org.carpool.claim_ride/$txnId');
         await _client.put(
           uri,
@@ -1069,7 +1078,7 @@ class MatrixService extends ChangeNotifier {
     }
 
     if (!_isOffline && _isLoggedIn) {
-      final txnId = 'm${DateTime.now().millisecondsSinceEpoch}';
+      final txnId = _nextUniqueId('m');
       final uri = Uri.parse('$_homeserver/_matrix/client/v3/rooms/$scheduleId/send/org.carpool.transfer_route/$txnId');
       await _client.put(
         uri,
@@ -1097,7 +1106,7 @@ class MatrixService extends ChangeNotifier {
     bool isUrgent = false,
   }) async {
     final announcement = Announcement(
-      id: 'ann_${DateTime.now().millisecondsSinceEpoch}',
+      id: _nextUniqueId('ann_'),
       scheduleId: scheduleId,
       title: title,
       message: message,
@@ -1107,7 +1116,7 @@ class MatrixService extends ChangeNotifier {
     await dbService.insertAnnouncement(announcement);
 
     if (!_isOffline && _isLoggedIn) {
-      final txnId = 'm${DateTime.now().millisecondsSinceEpoch}';
+      final txnId = _nextUniqueId('m');
       final eventType = isUrgent ? 'org.carpool.urgent_alert' : 'org.carpool.schedule_announcement';
       final uri = Uri.parse('$_homeserver/_matrix/client/v3/rooms/$scheduleId/send/$eventType/$txnId');
 
@@ -1230,7 +1239,7 @@ class MatrixService extends ChangeNotifier {
     String driverId,
   ) async {
     final record = AttendanceRecord(
-      id: 'att_${DateTime.now().millisecondsSinceEpoch}_$memberId',
+      id: _nextUniqueId('att_', suffix: '_$memberId'),
       scheduleId: scheduleId,
       eventTimestamp: eventTimestamp,
       memberId: memberId,
@@ -1261,14 +1270,14 @@ class MatrixService extends ChangeNotifier {
     };
 
     if (_isOffline || !_isLoggedIn) {
-      final eventId = 'pending_loc_${DateTime.now().millisecondsSinceEpoch}';
+      final eventId = _nextUniqueId('pending_loc_');
       await dbService.insertPendingEvent(eventId, 'location_update', scheduleId, jsonEncode(payloadMap));
       notifyListeners();
       return;
     }
 
     try {
-      final txnId = 'm${DateTime.now().millisecondsSinceEpoch}';
+      final txnId = _nextUniqueId('m');
       final uri = Uri.parse('$_homeserver/_matrix/client/v3/rooms/$scheduleId/send/org.carpool.location/$txnId');
 
       final res = await _client.put(
@@ -1280,11 +1289,11 @@ class MatrixService extends ChangeNotifier {
         body: jsonEncode(payloadMap),
       );
       if (res.statusCode != 200) {
-        final eventId = 'pending_loc_${DateTime.now().millisecondsSinceEpoch}';
+        final eventId = _nextUniqueId('pending_loc_');
         await dbService.insertPendingEvent(eventId, 'location_update', scheduleId, jsonEncode(payloadMap));
       }
     } catch (e) {
-      final eventId = 'pending_loc_${DateTime.now().millisecondsSinceEpoch}';
+      final eventId = _nextUniqueId('pending_loc_');
       await dbService.insertPendingEvent(eventId, 'location_update', scheduleId, jsonEncode(payloadMap));
     }
   }
@@ -1306,14 +1315,14 @@ class MatrixService extends ChangeNotifier {
     };
 
     if (_isOffline || !_isLoggedIn) {
-      final eventId = 'pending_enc_loc_${DateTime.now().millisecondsSinceEpoch}';
+      final eventId = _nextUniqueId('pending_enc_loc_');
       await dbService.insertPendingEvent(eventId, 'location_update', scheduleId, jsonEncode(payloadMap));
       notifyListeners();
       return;
     }
 
     try {
-      final txnId = 'm${DateTime.now().millisecondsSinceEpoch}';
+      final txnId = _nextUniqueId('m');
       final uri = Uri.parse('$_homeserver/_matrix/client/v3/rooms/$scheduleId/send/org.carpool.location_encrypted/$txnId');
 
       final res = await _client.put(
@@ -1325,11 +1334,11 @@ class MatrixService extends ChangeNotifier {
         body: jsonEncode(payloadMap),
       );
       if (res.statusCode != 200) {
-        final eventId = 'pending_enc_loc_${DateTime.now().millisecondsSinceEpoch}';
+        final eventId = _nextUniqueId('pending_enc_loc_');
         await dbService.insertPendingEvent(eventId, 'location_update', scheduleId, jsonEncode(payloadMap));
       }
     } catch (e) {
-      final eventId = 'pending_enc_loc_${DateTime.now().millisecondsSinceEpoch}';
+      final eventId = _nextUniqueId('pending_enc_loc_');
       await dbService.insertPendingEvent(eventId, 'location_update', scheduleId, jsonEncode(payloadMap));
     }
   }
@@ -1349,14 +1358,14 @@ class MatrixService extends ChangeNotifier {
     };
 
     if (_isOffline || !_isLoggedIn) {
-      final eventId = 'pending_checkin_${DateTime.now().millisecondsSinceEpoch}';
+      final eventId = _nextUniqueId('pending_checkin_');
       await dbService.insertPendingEvent(eventId, 'checkin', scheduleId, jsonEncode(payloadMap));
       notifyListeners();
       return;
     }
 
     try {
-      final txnId = 'm${DateTime.now().millisecondsSinceEpoch}';
+      final txnId = _nextUniqueId('m');
       final uri = Uri.parse('$_homeserver/_matrix/client/v3/rooms/$scheduleId/send/org.carpool.checkin/$txnId');
 
       final res = await _client.put(
@@ -1368,11 +1377,11 @@ class MatrixService extends ChangeNotifier {
         body: jsonEncode(payloadMap),
       );
       if (res.statusCode != 200) {
-        final eventId = 'pending_checkin_${DateTime.now().millisecondsSinceEpoch}';
+        final eventId = _nextUniqueId('pending_checkin_');
         await dbService.insertPendingEvent(eventId, 'checkin', scheduleId, jsonEncode(payloadMap));
       }
     } catch (e) {
-      final eventId = 'pending_checkin_${DateTime.now().millisecondsSinceEpoch}';
+      final eventId = _nextUniqueId('pending_checkin_');
       await dbService.insertPendingEvent(eventId, 'checkin', scheduleId, jsonEncode(payloadMap));
     }
   }
@@ -1386,14 +1395,14 @@ class MatrixService extends ChangeNotifier {
     };
 
     if (_isOffline || !_isLoggedIn) {
-      final eventId = 'pending_alert_${DateTime.now().millisecondsSinceEpoch}';
+      final eventId = _nextUniqueId('pending_alert_');
       await dbService.insertPendingEvent(eventId, 'delay_alert', scheduleId, jsonEncode(payloadMap));
       notifyListeners();
       return;
     }
 
     try {
-      final txnId = 'm${DateTime.now().millisecondsSinceEpoch}';
+      final txnId = _nextUniqueId('m');
       final uri = Uri.parse('$_homeserver/_matrix/client/v3/rooms/$scheduleId/send/org.carpool.alert/$txnId');
 
       final res = await _client.put(
@@ -1405,11 +1414,11 @@ class MatrixService extends ChangeNotifier {
         body: jsonEncode(payloadMap),
       );
       if (res.statusCode != 200) {
-        final eventId = 'pending_alert_${DateTime.now().millisecondsSinceEpoch}';
+        final eventId = _nextUniqueId('pending_alert_');
         await dbService.insertPendingEvent(eventId, 'delay_alert', scheduleId, jsonEncode(payloadMap));
       }
     } catch (e) {
-      final eventId = 'pending_alert_${DateTime.now().millisecondsSinceEpoch}';
+      final eventId = _nextUniqueId('pending_alert_');
       await dbService.insertPendingEvent(eventId, 'delay_alert', scheduleId, jsonEncode(payloadMap));
     }
   }
@@ -1427,7 +1436,7 @@ class MatrixService extends ChangeNotifier {
       final String payloadJson = event['payload_json'] as String;
 
       try {
-        final txnId = 'm${DateTime.now().millisecondsSinceEpoch}';
+        final txnId = _nextUniqueId('m');
         String matrixEventType = 'org.carpool.alert';
         if (eventType == 'location_update') {
           matrixEventType = 'org.carpool.location';
@@ -1543,7 +1552,7 @@ class MatrixService extends ChangeNotifier {
 
   // --- Circle & Room Operations ---
   Future<String> createCircle(String title, {String? icalFeedUrl}) async {
-    String scheduleId = 'room_${DateTime.now().millisecondsSinceEpoch}';
+    String scheduleId = _nextUniqueId('room_');
 
     if (!_isOffline && _isLoggedIn) {
       final createUri = Uri.parse('$_homeserver/_matrix/client/v3/createRoom');
@@ -1630,7 +1639,7 @@ class MatrixService extends ChangeNotifier {
   // --- Organization, Space & Group Chat Operations ---
 
   Future<Organization> createOrganization(String name, String icalFeedUrl) async {
-    String spaceId = 'org_${DateTime.now().millisecondsSinceEpoch}';
+    String spaceId = _nextUniqueId('org_');
 
     if (!_isOffline && _isLoggedIn) {
       final createUri = Uri.parse('$_homeserver/_matrix/client/v3/createRoom');
@@ -1693,7 +1702,7 @@ class MatrixService extends ChangeNotifier {
   }
 
   Future<CarpoolCircle> createCircleForOrg(String orgId, String circleName, String pickupAddress) async {
-    String circleRoomId = 'circle_${DateTime.now().millisecondsSinceEpoch}';
+    String circleRoomId = _nextUniqueId('circle_');
 
     if (!_isOffline && _isLoggedIn) {
       final createUri = Uri.parse('$_homeserver/_matrix/client/v3/createRoom');
@@ -1752,7 +1761,7 @@ class MatrixService extends ChangeNotifier {
   }
 
   Future<void> sendChatMessage(String roomId, String content, String senderName) async {
-    final msgId = 'msg_${DateTime.now().millisecondsSinceEpoch}';
+    final msgId = _nextUniqueId('msg_');
     final chatMsg = ChatMessage(
       id: msgId,
       roomId: roomId,
@@ -1765,7 +1774,7 @@ class MatrixService extends ChangeNotifier {
     await dbService.insertChatMessage(chatMsg);
 
     if (!_isOffline && _isLoggedIn) {
-      final txnId = 'm${DateTime.now().millisecondsSinceEpoch}';
+      final txnId = _nextUniqueId('m');
       final uri = Uri.parse('$_homeserver/_matrix/client/v3/rooms/$roomId/send/m.room.message/$txnId');
 
       await _client.put(
