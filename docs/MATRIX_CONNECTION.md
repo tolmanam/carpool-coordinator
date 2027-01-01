@@ -80,7 +80,7 @@ To guarantee a seamless experience for drivers in rural areas with poor connecti
 
 ### 5.1 Local Persistence & Optimistic Writes
 1. **Local SQLite Caching**: All outgoing events (`org.carpool.signup`, `org.carpool.location`, `org.carpool.alert`, `m.room.message`) MUST be committed locally to SQLite before network transmission.
-2. **Pending Event Queue**: When offline or when network requests fail, events MUST be stored in the `pending_events` table with unique transaction IDs (`txn_id`).
+2. **Pending Event Queue**: When offline or when network requests fail, events MUST be stored in the `cached_pending_events` table with unique transaction IDs (`id` reused as `txn_id` on flush).
 
 ### 5.2 Automatic Flush on Reconnection
 1. **Network Status Recovery**: Upon transitioning from offline/disconnected state to online state, the client MUST trigger `flushPendingEvents()`.

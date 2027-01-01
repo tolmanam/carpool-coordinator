@@ -6,9 +6,11 @@ import 'matrix_rust_sdk_ffi_stub.dart'
     if (dart.library.ffi) 'matrix_rust_sdk_ffi_native.dart';
 
 /// Dart FFI & Abstraction interface for matrix-rust-sdk native bindings.
-/// Supports zero-trust Olm/Megolm E2EE encryption, session creation,
-/// and key exchange with graceful fallback to REST API simulation when
-/// native shared libraries are not present on the host platform.
+///
+/// NOTE: Native Rust SDK symbols are NOT currently bound. When native bindings
+/// are unavailable, [encryptPayload] and [decryptPayload] fall back to plain
+/// Base64 encoding (NOT cryptographic Olm/Megolm E2EE) and
+/// [generateDeviceKeysPayload] emits placeholder key strings.
 class MatrixRustSdkBinding {
   static Object? _nativeLib;
   static bool _isNativeAvailable = false;
@@ -103,7 +105,7 @@ class MatrixRustSdkBinding {
       'user_id': userId,
       'device_id': deviceId,
       'algorithms': [
-        'm.olsen.v1.curve25519-aes-sha2',
+        'm.olm.v1.curve25519-aes-sha2',
         'm.megolm.v1.aes-sha2',
       ],
       'keys': {

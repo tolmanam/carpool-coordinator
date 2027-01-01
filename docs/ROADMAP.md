@@ -22,7 +22,7 @@ This document serves as the official, living roadmap and technical tracking guid
   - **Test**: `test/widgets_test.dart`
 
 - [x] **Local SQLite Persistence Layer (`DatabaseService`)**
-  - **Details**: SQLite schema creation and CRUD operations for `families`, `family_members`, `organizations`, `carpool_circles`, `organization_participants`, `schedules`, `signups`, `local_ical_events`, `route_waypoints`, `chat_messages`, and `pending_offline_events`. Supports cascading purges and migrations.
+  - **Details**: SQLite schema creation (`PRAGMA foreign_keys = ON`) and CRUD operations for `local_settings`, `cached_families`, `cached_family_members`, `cached_organizations`, `cached_carpool_circles`, `cached_org_participants`, `cached_chat_messages`, `cached_schedules`, `local_ical_events`, `cached_signups`, `cached_attendance_records`, `cached_announcements`, `cached_routes`, and `cached_pending_events`. Supports data purging. *(At-rest SQLite encryption is not yet implemented.)*
   - **User Stories**: US-101, US-102, US-104, US-403, US-406
   - **Implementation**: `lib/services/database_service.dart`
   - **Test**: `test/database_service_test.dart`
@@ -33,8 +33,8 @@ This document serves as the official, living roadmap and technical tracking guid
   - **Implementation**: `lib/models/models.dart`
   - **Test**: `test/database_service_test.dart`, `test/user_stories_test.dart`
 
-- [x] **Client-Side RFC 5545 iCal Parser (`IcalParserService`)**
-  - **Details**: Parse raw `.ics` calendar feed strings locally, expand recurring events (`RRULE`), and persist occurrences into local SQLite as `LocalIcalEvent` objects without external backend dependencies.
+- [ ] **Client-Side RFC 5545 iCal Parser (`IcalParserService`)** *(Partial)*
+  - **Details**: Parses `VEVENT` blocks (`UID`, `SUMMARY`, `DTSTART`, `DTEND`) locally into `LocalIcalEvent` objects. `RRULE` parsing and HTTP feed fetching/diffing are **not yet implemented** (current code repeats each event weekly for 3 extra weeks).
   - **User Stories**: US-301, US-303
   - **Implementation**: `lib/services/ical_parser_service.dart`
   - **Test**: `test/ical_parser_service_test.dart`
@@ -63,10 +63,10 @@ This document serves as the official, living roadmap and technical tracking guid
   - **Test**: `test/user_stories_test.dart`
 
 - [x] **Signup Matrix Custom Events (`org.carpool.signup`)**
-  - **Details**: Publish and sync ride signups and driver registrations as custom Matrix state events. Support optimistic local updates and background sync.
+  - **Details**: Publish and sync ride signups and driver registrations as custom Matrix room message events (`/send/org.carpool.signup/{txnId}`). Support optimistic local updates and background sync.
   - **User Stories**: US-105, US-201, US-205
   - **Implementation**: `lib/services/matrix_service.dart`, `lib/screens/schedule_screen.dart`
-  - **Test**: `test/user_stories_test.dart`
+  - **Test**: `test/user_stories_test.dart`, `test/matrix_service_test.dart`
 
 - [x] **In-App Matrix Group Chat (`m.room.message`)**
   - **Details**: Send and display text messages inside Family, Organization, and Circle rooms. Store messages in local SQLite for offline access.
@@ -127,10 +127,10 @@ This document serves as the official, living roadmap and technical tracking guid
   - **Test**: `test/matrix_service_test.dart`
 
 - [x] **Theme Switcher & App Settings (`SettingsScreen`)**
-  - **Details**: Toggle Light, Dark, and System Default themes via Material 3 theme provider. Display account status, homeserver details, build metadata (`AppInfo`), and logout reset controls.
+  - **Details**: Light and Dark mode toggle wired to `MaterialApp.themeMode` via `MatrixService`, notification sound selector, and both synced per-user in Matrix account data (`org.carpool.user_settings`) with local SQLite cache. Logout shows a confirmation dialog and invokes `DatabaseService.purgeAllData()` before `matrix.logout()`.
   - **User Stories**: US-404, US-406
-  - **Implementation**: `lib/screens/settings_screen.dart`, `lib/config/app_info.dart`, `lib/widgets/about_app_dialog.dart`
-  - **Test**: `test/app_info_test.dart`, `test/user_stories_test.dart`
+  - **Implementation**: `lib/main.dart`, `lib/services/matrix_service.dart`, `lib/screens/settings_screen.dart`, `lib/config/app_info.dart`, `lib/widgets/about_app_dialog.dart`
+  - **Test**: `test/app_info_test.dart`, `test/matrix_service_test.dart`, `test/settings_device_verification_test.dart`
 
 ---
 
@@ -143,8 +143,8 @@ This document serves as the official, living roadmap and technical tracking guid
   - **Target Files**: `lib/models/models.dart`, `lib/services/database_service.dart`, `lib/services/route_optimizer_service.dart`
   - **Test Target**: `test/user_stories_test.dart`
 
-- [x] **Location Data Minimization & Scoped E2EE Sharing (US-109)**
-  - **Details**: Encrypt exact home address and coordinate payload in Matrix events (`org.carpool.location_encrypted`), ensuring coordinates are shared strictly with the assigned driver during active commute windows.
+- [ ] **Location Data Minimization & Scoped E2EE Sharing (US-109)** *(Stubbed)*
+  - **Details**: `sendEncryptedLocation` currently sends plaintext coordinates under `encrypted_latitude`/`encrypted_longitude` keys without real E2EE or driver-only key scoping.
   - **User Stories**: US-109, US-307
   - **Target Files**: `lib/services/matrix_service.dart`, `lib/screens/active_route_screen.dart`
   - **Test Target**: `test/user_stories_test.dart`
@@ -178,8 +178,8 @@ This document serves as the official, living roadmap and technical tracking guid
 ### Phase 6: Organization Coordinator Tools & Leadership Delegation
 *Focus: QR/link onboarding, selective location privacy policies, multi-calendar feeds, emergency broadcasts, and zero-backend leadership handoff.*
 
-- [x] **Self-Service Onboarding & Profile Offboarding (US-306)**
-  - **Details**: Generate shareable `matrix.to` QR codes and deep links for circle joining. Provide self-service profile deletion and data purging triggers on logout/offboarding.
+- [ ] **Self-Service Onboarding & Profile Offboarding (US-306)** *(Partial)*
+  - **Details**: Shareable `matrix.to` link generation and `purgeAllData()` exist. QR dialog currently shows a static `Icons.qr_code_2` icon instead of rendering a scannable QR code, and logout does not invoke `purgeAllData()`.
   - **User Stories**: US-306
   - **Target Files**: `lib/screens/circles_screen.dart`, `lib/services/database_service.dart`
   - **Test Target**: `test/user_stories_test.dart`
@@ -225,13 +225,13 @@ This document serves as the official, living roadmap and technical tracking guid
 ### Phase 7: Native Matrix Rust SDK Integration & Background Streaming
 *Focus: Zero-trust end-to-end Megolm encryption via matrix-rust-sdk FFI bindings, native background location streaming, and Matrix Push Gateway integration.*
 
-- [x] **Native `matrix-rust-sdk` FFI Bindings**
-  - **Details**: Bind native Rust SDK FFI abstraction interface (`MatrixRustSdkBinding`) for client-side zero-trust Olm/Megolm E2EE encrypted sync, key exchange, and room state management across Android and iOS with graceful fallback to REST API simulation when native binary is omitted.
+- [ ] **Native `matrix-rust-sdk` FFI Bindings** *(Stubbed)*
+  - **Details**: `MatrixRustSdkBinding` defines a Dart abstraction interface with conditional FFI loading, but native Rust symbols are not bound and the Dart fallback uses plain Base64 encoding (not real Olm/Megolm E2EE).
   - **Target Files**: `lib/services/matrix_rust_sdk_binding.dart`, `lib/services/matrix_service.dart`
   - **Test Target**: `test/matrix_rust_sdk_test.dart`
 
-- [x] **Background Location Streaming & Matrix Push Gateway**
-  - **Details**: Implement native background GPS location streaming service (`BackgroundStreamingService`) and Matrix Push Gateway pusher registration (`/_matrix/client/v3/pushers/set`) for high-priority active drive alerts.
+- [ ] **Background Location Streaming & Matrix Push Gateway** *(Simulated)*
+  - **Details**: `BackgroundStreamingService` simulates periodic GPS drift on a `Timer` (no real device GPS plugin integrated) and registers a Matrix Push Gateway pusher (`/_matrix/client/v3/pushers/set`).
   - **Target Files**: `lib/services/background_streaming_service.dart`, `android/app/src/main/AndroidManifest.xml`
   - **Test Target**: `test/background_streaming_test.dart`
 
@@ -325,3 +325,4 @@ This document serves as the official, living roadmap and technical tracking guid
 | `test/matrix_device_keys_test.dart` | Ed25519/X25519 key derivation, canonical JSON normalization, signing, `DeviceKeyStore` secure persistence | **Passed** |
 | `test/settings_device_verification_test.dart` | Settings unverified banner, Element-style Security Key dialog, trust shields, device block/unblock, logout confirmation | **Passed** |
 | `test/login_screen_test.dart` | Clean inputs, Matrix ID host:port detection, custom homeserver toggle, SSO provider list, debounced flow status | **Passed** |
+| `test/schedule_screen_test.dart` | Seat capacity blocking (US-206), custom handoff PIN validation (US-212), driver Matrix signup dispatch (US-201), urgent alert banner (US-311) | **Passed** |

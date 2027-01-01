@@ -52,7 +52,7 @@ To achieve **zero cloud hosting or database maintenance costs** and absolute pri
 
 All heavy computational tasks are distributed to individual user devices, eliminating the need for backend servers:
 
-1. **Local Storage**: All persistent structures (local user settings, cached family profiles, synced calendars, and offline events) are stored locally in an encrypted SQLite database via `sqflite` (mobile), `sqflite_common_ffi` (desktop/tests), or `sqflite_common_ffi_web` (web) managed via `DatabaseService`.
+1. **Local Storage**: All persistent structures (local user settings, cached family profiles, synced calendars, and offline events) are stored locally in a SQLite database via `sqflite` (mobile), `sqflite_common_ffi` (desktop/tests), or `sqflite_common_ffi_web` (web) managed via `DatabaseService`. *(Note: at-rest database encryption via SQLCipher is planned, not yet implemented.)*
 2. **Local Route & ETA Solvers**: Driving routes are calculated in the driver's application using client-side Traveling Salesperson Problem (TSP) algorithms with Haversine distance calculations in `RouteOptimizerService`.
 3. **iCal Fetching & Syncing**: Native Android, iOS, Desktop, and Web clients fetch external `.ics` feeds directly from calendar hosts, parsing them locally via `IcalParserService`.
 

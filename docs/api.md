@@ -48,12 +48,19 @@ We implement client-side iCal feed parsing in `IcalParserService` (`lib/services
 
 ```dart
 class IcalParserService {
+  /// Detects overlapping schedule events for multi-child or multi-circle coordination.
+  static List<ScheduleConflict> detectScheduleConflicts(List<LocalIcalEvent> events) {
+    // ...
+    return [];
+  }
+
   /// Parses RFC 5545 iCal feed string into local event instances.
-  List<LocalIcalEvent> parseIcalString(String icalContent, String scheduleId) {
+  /// Note: RRULE parsing is not yet implemented; current implementation
+  /// repeats each VEVENT weekly for 3 additional weeks.
+  static List<LocalIcalEvent> parseIcalContent(String icalString, String scheduleId) {
     // 1. Extract VEVENT blocks
-    // 2. Parse SUMMARY, DTSTART, DTEND, RRULE attributes
-    // 3. Resolve recurring occurrences
-    // 4. Return list of LocalIcalEvent objects
+    // 2. Parse UID, SUMMARY, DTSTART, DTEND attributes
+    // 3. Return list of LocalIcalEvent objects
     return [];
   }
 }
@@ -91,71 +98,46 @@ class RouteWaypoint {
 }
 
 class RouteOptimizerService {
-  /// Solves TSP using a Greedy Nearest Neighbor heuristic using Haversine distance formula.
-  List<RouteWaypoint> solveOptimalRoute({
-    required String scheduleId,
+  /// Resolves the pickup location for a family member for a given event timestamp,
+  /// factoring in co-parenting custody schedules (weekday 1=Mon..7=Sun in UTC).
+  static LocationCoord resolveRiderLocation({
+    required FamilyMember member,
+    required Family family,
     required int eventTimestamp,
-    required String driverMemberId,
-    required double driverLat,
-    required double driverLng,
-    required double destLat,
-    required double destLng,
-    required List<Map<String, dynamic>> riders, // [{ 'member_id': id, 'lat': lat, 'lng': lng }]
-    required int targetArrivalTime, // Unix timestamp in ms
-    double averageSpeedKph = 30.0,
   }) {
-    List<Map<String, dynamic>> unvisited = List.from(riders);
-    double currentLat = driverLat;
-    double currentLng = driverLng;
-
-    List<Map<String, dynamic>> orderedStops = [];
-
-    // 1. Order stops by nearest neighbor
-    while (unvisited.isNotEmpty) {
-      int nearestIdx = 0;
-      double minDistance = double.infinity;
-
-      for (int i = 0; i < unvisited.length; i++) {
-        double dist = calculateHaversineDistance(
-          currentLat,
-          currentLng,
-          unvisited[i]['lat'] as double,
-          unvisited[i]['lng'] as double,
-        );
-        if (dist < minDistance) {
-          minDistance = dist;
-          nearestIdx = i;
-        }
-      }
-
-      var nextStop = unvisited.removeAt(nearestIdx);
-      orderedStops.add(nextStop);
-      currentLat = nextStop['lat'] as double;
-      currentLng = nextStop['lng'] as double;
-    }
-
-    // 2. Build waypoint list and back-calculate arrival timing working backwards from destination
     // ...
+  }
+
+  /// Solves TSP using a Greedy Nearest Neighbor heuristic using Haversine distance formula.
+  static List<RouteWaypoint> solveOptimalRoute(
+    LocationCoord driverHome,
+    LocationCoord destination,
+    List<LocationCoord> riders,
+    int eventTimestamp,
+  ) {
+    // 1. Add driver_start waypoint (30 mins before eventTimestamp)
+    // 2. Order rider stops by greedy nearest neighbor using haversineDistance
+    // 3. Add destination waypoint at eventTimestamp
     return [];
   }
 
   /// Calculates spherical distance between coordinates in kilometers using Haversine formula.
-  static double calculateHaversineDistance(
+  static double haversineDistance(
       double lat1, double lon1, double lat2, double lon2) {
     const double r = 6371.0; // Earth's radius in kilometers
-    double dLat = _toRadians(lat2 - lat1);
-    double dLon = _toRadians(lon2 - lon1);
+    final dLat = _degreesToRadians(lat2 - lat1);
+    final dLon = _degreesToRadians(lon2 - lon1);
 
-    double a = sin(dLat / 2) * sin(dLat / 2) +
-        cos(_toRadians(lat1)) *
-            cos(_toRadians(lat2)) *
+    final a = sin(dLat / 2) * sin(dLat / 2) +
+        cos(_degreesToRadians(lat1)) *
+            cos(_degreesToRadians(lat2)) *
             sin(dLon / 2) *
             sin(dLon / 2);
-    double c = 2 * atan2(sqrt(a), sqrt(1 - a));
+    final c = 2 * atan2(sqrt(a), sqrt(1 - a));
     return r * c;
   }
 
-  static double _toRadians(double degree) => degree * pi / 180.0;
+  static double _degreesToRadians(double degree) => degree * (pi / 180.0);
 }
 ```
 

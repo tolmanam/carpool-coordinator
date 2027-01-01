@@ -168,6 +168,7 @@ class _CirclesScreenState extends State<CirclesScreen> {
   void _handleToggleParticipant(String memberId) async {
     if (_selectedOrg == null) return;
     final db = Provider.of<DatabaseService>(context, listen: false);
+    final matrix = Provider.of<MatrixService>(context, listen: false);
 
     final isParticipant = _orgParticipants.any((p) => p.memberId == memberId);
     if (isParticipant) {
@@ -181,6 +182,8 @@ class _CirclesScreenState extends State<CirclesScreen> {
       ));
     }
 
+    final updated = await db.getOrgParticipants(_selectedOrg!.orgId);
+    await matrix.publishOrgParticipants(_selectedOrg!.orgId, updated);
     await _loadOrgDetails(_selectedOrg!.orgId);
   }
 

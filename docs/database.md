@@ -187,68 +187,83 @@ The local offline database is managed in Flutter via `DatabaseService` (`lib/ser
 
 ### Core Tables SQL Schema
 
+> Matches `lib/services/database_service.dart` (`PRAGMA foreign_keys = ON`).
+
 ```sql
--- App settings and Matrix credentials cache
-CREATE TABLE settings (
+-- App settings and local preferences
+CREATE TABLE local_settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
 
 -- Family profiles
-CREATE TABLE family_profiles (
-  family_id TEXT PRIMARY KEY,
+CREATE TABLE cached_families (
+  matrix_id TEXT PRIMARY KEY,
   family_name TEXT NOT NULL,
-  address_text TEXT NOT NULL,
   latitude REAL NOT NULL,
-  longitude REAL NOT NULL
+  longitude REAL NOT NULL,
+  address_text TEXT,
+  last_updated INTEGER NOT NULL
 );
 
 -- Family members
-CREATE TABLE family_members (
+CREATE TABLE cached_family_members (
   member_id TEXT PRIMARY KEY,
-  family_id TEXT NOT NULL,
-  member_name TEXT NOT NULL,
+  matrix_id TEXT NOT NULL,
+  name TEXT NOT NULL,
   role TEXT NOT NULL,
-  is_adult INTEGER NOT NULL DEFAULT 1,
-  can_drive INTEGER NOT NULL DEFAULT 0,
-  member_matrix_id TEXT DEFAULT '',
-  email TEXT DEFAULT '',
-  phone TEXT DEFAULT '',
-  avatar_url TEXT DEFAULT '',
-  emergency_contact TEXT DEFAULT '',
-  FOREIGN KEY (family_id) REFERENCES family_profiles (family_id) ON DELETE CASCADE
+  is_adult INTEGER DEFAULT 1,
+  can_drive INTEGER DEFAULT 0,
+  member_matrix_id TEXT,
+  email TEXT,
+  avatar_url TEXT,
+  phone TEXT,
+  emergency_contact TEXT,
+  requires_booster_seat INTEGER DEFAULT 0,
+  medical_notes TEXT,
+  custody_schedule_json TEXT,
+  is_delegated_helper INTEGER DEFAULT 0,
+  license_number TEXT,
+  insurance_attestation INTEGER DEFAULT 0,
+  liability_confirmed INTEGER DEFAULT 0,
+  max_detour_minutes INTEGER DEFAULT 15,
+  supports_booster_seats INTEGER DEFAULT 1,
+  booster_capacity INTEGER DEFAULT 2,
+  FOREIGN KEY (matrix_id) REFERENCES cached_families (matrix_id) ON DELETE CASCADE
 );
 
 -- Organizations (Matrix Spaces)
-CREATE TABLE organizations (
+CREATE TABLE cached_organizations (
   org_id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
-  ical_feed_url TEXT NOT NULL,
-  is_carpool_org INTEGER NOT NULL DEFAULT 1
+  ical_feed_url TEXT,
+  matrix_space_id TEXT,
+  homeserver_url TEXT DEFAULT 'https://matrix.org',
+  location_privacy_enforced INTEGER DEFAULT 0,
+  additional_ical_feeds_json TEXT
 );
 
 -- Carpool Circles (Child Rooms)
-CREATE TABLE carpool_circles (
+CREATE TABLE cached_carpool_circles (
   circle_id TEXT PRIMARY KEY,
   org_id TEXT NOT NULL,
   name TEXT NOT NULL,
-  room_id TEXT NOT NULL,
-  FOREIGN KEY (org_id) REFERENCES organizations (org_id) ON DELETE CASCADE
+  matrix_room_id TEXT,
+  pickup_address TEXT,
+  FOREIGN KEY (org_id) REFERENCES cached_organizations (org_id) ON DELETE CASCADE
 );
 
 -- Organization Participants
-CREATE TABLE organization_participants (
+CREATE TABLE cached_org_participants (
   id TEXT PRIMARY KEY,
   org_id TEXT NOT NULL,
   member_id TEXT NOT NULL,
-  circle_id TEXT DEFAULT '',
-  FOREIGN KEY (org_id) REFERENCES organizations (org_id) ON DELETE CASCADE,
-  FOREIGN KEY (member_id) REFERENCES family_members (member_id) ON DELETE CASCADE
+  circle_id TEXT
 );
 
 -- Chat Messages
-CREATE TABLE chat_messages (
-  message_id TEXT PRIMARY KEY,
+CREATE TABLE cached_chat_messages (
+  id TEXT PRIMARY KEY,
   room_id TEXT NOT NULL,
   sender_id TEXT NOT NULL,
   sender_name TEXT NOT NULL,
@@ -257,15 +272,14 @@ CREATE TABLE chat_messages (
 );
 
 -- Schedules
-CREATE TABLE schedules (
+CREATE TABLE cached_schedules (
   schedule_id TEXT PRIMARY KEY,
-  org_id TEXT NOT NULL,
   title TEXT NOT NULL,
-  ical_feed_url TEXT NOT NULL,
+  ical_feed_url TEXT,
   latitude REAL NOT NULL,
   longitude REAL NOT NULL,
-  address_text TEXT NOT NULL,
-  FOREIGN KEY (org_id) REFERENCES organizations (org_id) ON DELETE CASCADE
+  address_text TEXT,
+  homeserver_url TEXT DEFAULT 'https://matrix.org'
 );
 
 -- Local iCal parsed events
@@ -275,48 +289,70 @@ CREATE TABLE local_ical_events (
   title TEXT NOT NULL,
   start_time INTEGER NOT NULL,
   end_time INTEGER NOT NULL,
-  FOREIGN KEY (schedule_id) REFERENCES schedules (schedule_id) ON DELETE CASCADE
+  FOREIGN KEY (schedule_id) REFERENCES cached_schedules (schedule_id) ON DELETE CASCADE
 );
 
 -- Signups (Ride / Driver)
-CREATE TABLE signups (
+CREATE TABLE cached_signups (
   id TEXT PRIMARY KEY,
   schedule_id TEXT NOT NULL,
   event_timestamp INTEGER NOT NULL,
   member_id TEXT NOT NULL,
   role TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'scheduled',
+  status TEXT NOT NULL,
   seat_capacity INTEGER DEFAULT 4,
-  FOREIGN KEY (schedule_id) REFERENCES schedules (schedule_id) ON DELETE CASCADE,
-  FOREIGN KEY (member_id) REFERENCES family_members (member_id) ON DELETE CASCADE
+  equipment_tags TEXT,
+  booster_count INTEGER DEFAULT 0,
+  claimed_by_driver_id TEXT,
+  handoff_pin_required INTEGER DEFAULT 0,
+  handoff_pin TEXT,
+  transferred_from_driver_id TEXT
 );
 
--- Pending offline Matrix events queue
-CREATE TABLE pending_offline_events (
-  id TEXT PRIMARY KEY,
-  event_type TEXT NOT NULL,
-  room_id TEXT NOT NULL,
-  payload_json TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-);
-
--- Route Waypoints
-CREATE TABLE route_waypoints (
+-- Attendance records (pickup / dropoff check-ins)
+CREATE TABLE cached_attendance_records (
   id TEXT PRIMARY KEY,
   schedule_id TEXT NOT NULL,
   event_timestamp INTEGER NOT NULL,
   member_id TEXT NOT NULL,
-  type TEXT NOT NULL,
-  latitude REAL NOT NULL,
-  longitude REAL NOT NULL,
-  estimated_time INTEGER NOT NULL,
-  is_completed INTEGER NOT NULL DEFAULT 0,
-  FOREIGN KEY (schedule_id) REFERENCES schedules (schedule_id) ON DELETE CASCADE
+  check_in_type TEXT NOT NULL,
+  timestamp INTEGER NOT NULL,
+  driver_id TEXT
+);
+
+-- Schedule announcements & urgent alerts
+CREATE TABLE cached_announcements (
+  id TEXT PRIMARY KEY,
+  schedule_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  message TEXT NOT NULL,
+  is_urgent INTEGER DEFAULT 0,
+  timestamp INTEGER NOT NULL
+);
+
+-- Cached computed routes
+CREATE TABLE cached_routes (
+  id TEXT PRIMARY KEY,
+  schedule_id TEXT NOT NULL,
+  event_timestamp INTEGER NOT NULL,
+  driver_id TEXT NOT NULL,
+  estimated_departure INTEGER NOT NULL,
+  waypoints_json TEXT NOT NULL,
+  route_polyline TEXT
+);
+
+-- Pending offline Matrix events queue
+CREATE TABLE cached_pending_events (
+  id TEXT PRIMARY KEY,
+  event_type TEXT NOT NULL,
+  schedule_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
 );
 ```
 
 ### Schema Synchronization Flow
 
-1. On App Launch, `DatabaseService.init()` initializes SQLite database tables across supported platforms.
+1. On App Launch, `DatabaseService.initDatabase()` initializes SQLite database tables across supported platforms (with `PRAGMA foreign_keys = ON`).
 2. Incoming Matrix state and message events from `/sync` are parsed by `MatrixService` and updated in SQLite via `DatabaseService`.
 3. Flutter UI components observe state via Provider (`ChangeNotifierProvider`), ensuring reactive UI rendering.

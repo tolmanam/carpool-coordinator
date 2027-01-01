@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -8,6 +9,8 @@ import 'package:carpool_coordinator/services/matrix_service.dart';
 import 'package:carpool_coordinator/services/route_optimizer_service.dart';
 import 'package:carpool_coordinator/services/ical_parser_service.dart';
 import 'package:carpool_coordinator/models/models.dart';
+
+import 'support/in_memory_device_key_store.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -155,50 +158,114 @@ void main() {
       expect(ridersInDb.length >= driverInDb.seatCapacity, isTrue); // Capacity full
     });
 
-    test('US-207: Offline Driver Delay & Location Event Queueing', () async {
+    test('US-207: Offline Event Queueing flushes exact Matrix event types and reuses txnId', () async {
+      final sentRequests = <http.Request>[];
       final mockClient = http_testing.MockClient((request) async {
-        return http.Response('{"event_id": "event_123"}', 200);
+        if (request.url.path.endsWith('/login')) {
+          return http.Response('{"access_token":"t1","user_id":"@alice:matrix.org","device_id":"D1"}', 200);
+        }
+        if (request.url.path.endsWith('/sync')) {
+          return http.Response('{"next_batch":"s1","rooms":{"join":{}}}', 200);
+        }
+        if (request.url.path.contains('/send/')) {
+          sentRequests.add(request);
+          return http.Response('{"event_id": "event_123"}', 200);
+        }
+        return http.Response('{}', 200);
       });
-      final testMatrixService = MatrixService(dbService: dbService, client: mockClient);
+      final testMatrixService = MatrixService(
+        dbService: dbService,
+        client: mockClient,
+        deviceKeyStore: InMemoryDeviceKeyStore(),
+      );
 
       testMatrixService.toggleOfflineMode(true);
       await testMatrixService.login('alice', 'password123');
 
       final scheduleId = 'sched_route_1';
 
-      // Send delay alert and location while offline
+      // Queue all offline event types
       await testMatrixService.sendAlert(scheduleId, 'delay_10m', 'Traffic delay on I-5');
       await testMatrixService.sendLocation(scheduleId, 34.05, -118.25, []);
+      await testMatrixService.sendEncryptedLocation(scheduleId, 34.06, -118.26, '@driver:matrix.org', []);
+      await testMatrixService.sendCheckinEvent(scheduleId, 'child_1', 'pickup', notes: 'Boarded');
 
-      // Check pending events stored locally in database
       final pending = await dbService.getPendingEvents();
-      expect(pending.length, equals(2));
+      expect(pending.length, equals(4));
+      final queuedIds = pending.map((e) => e['id'] as String).toSet();
       expect(pending.any((e) => e['event_type'] == 'delay_alert'), isTrue);
       expect(pending.any((e) => e['event_type'] == 'location_update'), isTrue);
+      expect(pending.any((e) => e['event_type'] == 'location_encrypted'), isTrue);
+      expect(pending.any((e) => e['event_type'] == 'checkin'), isTrue);
 
-      // Flush queue upon simulated reconnect
+      // Flush queue upon reconnect
       testMatrixService.toggleOfflineMode(false);
       await testMatrixService.flushPendingEvents();
 
-      // Verify queue is processed
       final pendingAfter = await dbService.getPendingEvents();
       expect(pendingAfter.isEmpty, isTrue);
+
+      // Assert every queued event hit its exact Matrix event type and reused its queued id as txnId.
+      expect(sentRequests.length, equals(4));
+      final sentPaths = sentRequests.map((r) => r.url.path).toList();
+      expect(sentPaths.any((p) => p.contains('/send/org.carpool.alert/')), isTrue);
+      expect(sentPaths.any((p) => p.contains('/send/org.carpool.location/')), isTrue);
+      expect(sentPaths.any((p) => p.contains('/send/org.carpool.location_encrypted/')), isTrue);
+      expect(sentPaths.any((p) => p.contains('/send/org.carpool.checkin/')), isTrue);
+      final flushedTxnIds = sentRequests.map((r) => r.url.pathSegments.last).toSet();
+      expect(flushedTxnIds, equals(queuedIds));
     });
 
-    test('US-304: Loose Coordination iCal Sync Protocol', () async {
-      final roomId = 'room_soccer_org';
+    test('US-304: Online iCal Sync Lock skips recent sync and records lock state', () async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      int storedLastSyncTs = now;
+      final putRequests = <http.Request>[];
 
-      // Initially should sync
-      final shouldSync1 = await matrixService.shouldSyncIcalFeed(roomId);
-      expect(shouldSync1, isTrue);
+      final mockClient = http_testing.MockClient((request) async {
+        if (request.url.path.endsWith('/login')) {
+          return http.Response('{"access_token":"t1","user_id":"@alice:matrix.org","device_id":"D1"}', 200);
+        }
+        if (request.url.path.endsWith('/sync')) {
+          return http.Response('{"next_batch":"s1","rooms":{"join":{}}}', 200);
+        }
+        if (request.url.path.contains('/state/org.carpool.ical_lock/')) {
+          if (request.method == 'GET') {
+            return http.Response(jsonEncode({'last_sync_ts': storedLastSyncTs}), 200);
+          }
+          if (request.method == 'PUT') {
+            putRequests.add(request);
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            storedLastSyncTs = body['last_sync_ts'] as int;
+            return http.Response('{"event_id":"ev_lock"}', 200);
+          }
+        }
+        return http.Response('{}', 200);
+      });
 
-      // Record sync timestamp
-      await matrixService.recordIcalFeedSynced(roomId);
+      final onlineMatrix = MatrixService(
+        dbService: dbService,
+        client: mockClient,
+        deviceKeyStore: InMemoryDeviceKeyStore(),
+      );
+      await onlineMatrix.login('@alice:matrix.org', 'pw', homeserverUrl: 'https://matrix.org');
 
-      // Verify shouldSyncIcalFeed returns false when offline/simulated recent sync
-      matrixService.toggleOfflineMode(true);
-      final shouldSync2 = await matrixService.shouldSyncIcalFeed(roomId);
-      expect(shouldSync2, isTrue); // In offline fallback mode, defaults to true so local client can sync if needed
+      final roomId = '!soccer:matrix.org';
+
+      // Recent lock -> should skip
+      expect(await onlineMatrix.shouldSyncIcalFeed(roomId, intervalMinutes: 120), isFalse);
+
+      // Expired lock (3 hours ago) -> should sync
+      storedLastSyncTs = now - const Duration(hours: 3).inMilliseconds;
+      expect(await onlineMatrix.shouldSyncIcalFeed(roomId, intervalMinutes: 120), isTrue);
+
+      // Recording sync PUTs lock state with metadata
+      await onlineMatrix.recordIcalFeedSynced(roomId);
+      expect(putRequests.length, equals(1));
+      final body = jsonDecode(putRequests.first.body) as Map<String, dynamic>;
+      expect(body['synced_by'], equals('@alice:matrix.org'));
+      expect(body['device_id'], equals('D1'));
+      expect(body['last_sync_ts'], isA<int>());
+      expect(await onlineMatrix.shouldSyncIcalFeed(roomId, intervalMinutes: 120), isFalse);
     });
 
     test('US-201 & US-205: Drive Sign-Up and Driver Replacement', () async {
@@ -313,11 +380,20 @@ void main() {
 
       final pending = await dbService.getPendingEvents();
       expect(pending.length, equals(2));
-      expect(pending.any((e) => e['event_type'] == 'location_update'), isTrue);
+      expect(pending.any((e) => e['event_type'] == 'location_encrypted'), isTrue);
       expect(pending.any((e) => e['event_type'] == 'checkin'), isTrue);
     });
 
     test('US-110 & US-112: Child Safety Attributes & Delegated Helper Profile', () async {
+      await dbService.insertFamily(Family(
+        matrixId: '@parent:matrix.org',
+        familyName: 'Parent Family',
+        latitude: 34.0,
+        longitude: -118.0,
+        addressText: '1 Main St',
+        lastUpdated: 0,
+      ));
+
       final childSafety = FamilyMember(
         memberId: 'child_safety_1',
         matrixId: '@parent:matrix.org',
@@ -461,10 +537,133 @@ void main() {
       expect(records.first.driverId, equals('driver_alice'));
     });
 
-    test('US-313: Leadership Transfer & Matrix Room Power Levels', () async {
-      // Test offline/mock power level update execution
-      matrixService.toggleOfflineMode(true);
-      await matrixService.updateRoomPowerLevels('room_lead_123', '@co_coordinator:matrix.org', 50);
+    test('US-313: Leadership Transfer preserves existing power levels and updates target user', () async {
+      http.Request? putReq;
+      final mockClient = http_testing.MockClient((request) async {
+        if (request.url.path.endsWith('/login')) {
+          return http.Response('{"access_token":"t1","user_id":"@alice:matrix.org","device_id":"D1"}', 200);
+        }
+        if (request.url.path.endsWith('/sync')) {
+          return http.Response('{"next_batch":"s1","rooms":{"join":{}}}', 200);
+        }
+        if (request.url.path.contains('/state/m.room.power_levels/')) {
+          if (request.method == 'GET') {
+            return http.Response(jsonEncode({'users': {'@alice:matrix.org': 100}, 'state_default': 50}), 200);
+          }
+          if (request.method == 'PUT') {
+            putReq = request;
+            return http.Response('{"event_id":"ev_pl"}', 200);
+          }
+        }
+        return http.Response('{}', 200);
+      });
+
+      final onlineMatrix = MatrixService(
+        dbService: dbService,
+        client: mockClient,
+        deviceKeyStore: InMemoryDeviceKeyStore(),
+      );
+      await onlineMatrix.login('@alice:matrix.org', 'pw', homeserverUrl: 'https://matrix.org');
+      await onlineMatrix.updateRoomPowerLevels('!room:matrix.org', '@co_coordinator:matrix.org', 50);
+
+      expect(putReq, isNotNull);
+      final body = jsonDecode(putReq!.body) as Map<String, dynamic>;
+      expect(body['users']['@alice:matrix.org'], equals(100));
+      expect(body['users']['@co_coordinator:matrix.org'], equals(50));
+    });
+
+    test('US-103: inviteMember sends POST /invite with target user_id', () async {
+      http.Request? inviteReq;
+      final mockClient = http_testing.MockClient((request) async {
+        if (request.url.path.endsWith('/login')) {
+          return http.Response('{"access_token":"t1","user_id":"@alice:matrix.org","device_id":"D1"}', 200);
+        }
+        if (request.url.path.endsWith('/sync')) {
+          return http.Response('{"next_batch":"s1","rooms":{"join":{}}}', 200);
+        }
+        if (request.url.path.endsWith('/invite')) {
+          inviteReq = request;
+          return http.Response('{}', 200);
+        }
+        return http.Response('{}', 200);
+      });
+
+      final onlineMatrix = MatrixService(
+        dbService: dbService,
+        client: mockClient,
+        deviceKeyStore: InMemoryDeviceKeyStore(),
+      );
+      await onlineMatrix.login('@alice:matrix.org', 'pw', homeserverUrl: 'https://matrix.org');
+      await onlineMatrix.inviteMember('!circle:matrix.org', '@bob:matrix.org');
+
+      expect(inviteReq, isNotNull);
+      expect(inviteReq!.method, equals('POST'));
+      final body = jsonDecode(inviteReq!.body) as Map<String, dynamic>;
+      expect(body['user_id'], equals('@bob:matrix.org'));
+    });
+
+    test('syncJoinedRooms preserves full org.carpool.signup metadata', () async {
+      final mockClient = http_testing.MockClient((request) async {
+        if (request.url.path.endsWith('/login')) {
+          return http.Response('{"access_token":"t1","user_id":"@alice:matrix.org","device_id":"D1"}', 200);
+        }
+        if (request.url.path.endsWith('/sync')) {
+          return http.Response(
+            jsonEncode({
+              'next_batch': 's2',
+              'rooms': {
+                'join': {
+                  '!room1:matrix.org': {
+                    'state': {
+                      'events': [
+                        {'type': 'm.room.name', 'content': {'name': 'U10 Soccer'}},
+                      ],
+                    },
+                    'timeline': {
+                      'events': [
+                        {
+                          'event_id': 'ev_signup_1',
+                          'type': 'org.carpool.signup',
+                          'content': {
+                            'member_id': 'child_1',
+                            'role': 'rider',
+                            'status': 'claimed',
+                            'event_timestamp': 1700000000000,
+                            'seat_capacity': 3,
+                            'equipment_tags': 'cello',
+                            'booster_count': 1,
+                            'claimed_by_driver_id': 'driver_bob',
+                            'handoff_pin_required': true,
+                            'transferred_from_driver_id': 'driver_alice',
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 200);
+      });
+
+      final onlineMatrix = MatrixService(
+        dbService: dbService,
+        client: mockClient,
+        deviceKeyStore: InMemoryDeviceKeyStore(),
+      );
+      await onlineMatrix.login('@alice:matrix.org', 'pw', homeserverUrl: 'https://matrix.org');
+
+      final signups = await dbService.getSignups('!room1:matrix.org');
+      expect(signups.length, equals(1));
+      expect(signups.first.equipmentTags, equals('cello'));
+      expect(signups.first.boosterCount, equals(1));
+      expect(signups.first.seatCapacity, equals(3));
+      expect(signups.first.claimedByDriverId, equals('driver_bob'));
+      expect(signups.first.handoffPinRequired, isTrue);
+      expect(signups.first.transferredFromDriverId, equals('driver_alice'));
     });
 
     test('US-209 & US-212 & US-213: Ride Claiming, Optional Handoff PIN & Emergency Segment Transfer Protocol', () async {
@@ -500,6 +699,15 @@ void main() {
     });
 
     test('US-210 & US-211: Optional Driver Credentials & Booster Seat Compatibility', () async {
+      await dbService.insertFamily(Family(
+        matrixId: '@parent:matrix.org',
+        familyName: 'Parent Family',
+        latitude: 34.0,
+        longitude: -118.0,
+        addressText: '1 Main St',
+        lastUpdated: 0,
+      ));
+
       final driverWithCredentials = FamilyMember(
         memberId: 'driver_cred_1',
         matrixId: '@parent:matrix.org',

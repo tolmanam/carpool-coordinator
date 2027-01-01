@@ -28,6 +28,9 @@ class DatabaseService extends ChangeNotifier {
     _db = await openDatabase(
       path,
       version: 1,
+      onConfigure: (db) async {
+        await db.execute('PRAGMA foreign_keys = ON');
+      },
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE local_settings (
@@ -255,6 +258,14 @@ class DatabaseService extends ChangeNotifier {
     return res.map((m) => LocalIcalEvent.fromMap(m)).toList();
   }
 
+  Future<List<LocalIcalEvent>> getAllIcalEvents() async {
+    final res = await db.query(
+      'local_ical_events',
+      orderBy: 'start_time ASC',
+    );
+    return res.map((m) => LocalIcalEvent.fromMap(m)).toList();
+  }
+
   Future<void> insertIcalEvents(List<LocalIcalEvent> events) async {
     final batch = db.batch();
     for (final e in events) {
@@ -272,6 +283,11 @@ class DatabaseService extends ChangeNotifier {
       where: 'schedule_id = ?',
       whereArgs: [scheduleId],
     );
+    return res.map((m) => Signup.fromMap(m)).toList();
+  }
+
+  Future<List<Signup>> getAllSignups() async {
+    final res = await db.query('cached_signups');
     return res.map((m) => Signup.fromMap(m)).toList();
   }
 
@@ -426,6 +442,11 @@ class DatabaseService extends ChangeNotifier {
     return res.map((m) => OrganizationParticipant.fromMap(m)).toList();
   }
 
+  Future<List<OrganizationParticipant>> getAllOrgParticipants() async {
+    final res = await db.query('cached_org_participants');
+    return res.map((m) => OrganizationParticipant.fromMap(m)).toList();
+  }
+
   Future<void> insertOrgParticipant(OrganizationParticipant participant) async {
     await db.insert(
       'cached_org_participants',
@@ -516,6 +537,14 @@ class DatabaseService extends ChangeNotifier {
       'cached_announcements',
       where: 'schedule_id = ?',
       whereArgs: [scheduleId],
+      orderBy: 'timestamp DESC',
+    );
+    return res.map((m) => Announcement.fromMap(m)).toList();
+  }
+
+  Future<List<Announcement>> getAllAnnouncements() async {
+    final res = await db.query(
+      'cached_announcements',
       orderBy: 'timestamp DESC',
     );
     return res.map((m) => Announcement.fromMap(m)).toList();

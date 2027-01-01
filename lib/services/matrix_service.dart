@@ -30,6 +30,8 @@ class MatrixService extends ChangeNotifier {
   bool _isOffline = false;
   bool _isCurrentDeviceVerified = false;
   String _currentDeviceFingerprint = '';
+  String _themeMode = 'light'; // 'light' | 'dark'
+  String _notificationSound = 'Default'; // 'Default' | 'Chime' | 'Mute'
 
   List<MatrixDevice> _devices = [];
 
@@ -42,6 +44,8 @@ class MatrixService extends ChangeNotifier {
   bool get isOffline => _isOffline;
   bool get isCurrentDeviceVerified => _isCurrentDeviceVerified;
   String get currentDeviceFingerprint => _currentDeviceFingerprint;
+  String get themeMode => _themeMode;
+  String get notificationSound => _notificationSound;
   MatrixDeviceKeys? get deviceKeys => _deviceKeys;
   List<MatrixDevice> get devices => List.unmodifiable(_devices);
 
@@ -158,11 +162,221 @@ class MatrixService extends ChangeNotifier {
       _isCurrentDeviceVerified = false;
     }
 
+    await _loadUserPreferencesFromLocal();
+
     if (_isLoggedIn && !_isOffline) {
+      unawaited(fetchUserPreferences());
+      unawaited(fetchFamilyProfile());
       unawaited(fetchDevices());
       unawaited(syncJoinedRooms());
     }
     notifyListeners();
+  }
+
+  Future<void> _loadUserPreferencesFromLocal() async {
+    final storedTheme = await dbService.getSetting('theme_mode');
+    if (storedTheme == 'light' || storedTheme == 'dark') {
+      _themeMode = storedTheme!;
+    }
+    final storedSound = await dbService.getSetting('notification_sound');
+    if (storedSound != null && storedSound.isNotEmpty) {
+      _notificationSound = storedSound;
+    }
+  }
+
+  /// Fetches per-user preferences (`theme_mode`, `notification_sound`) from Matrix
+  /// account data (`org.carpool.user_settings`) and caches them locally.
+  Future<void> fetchUserPreferences() async {
+    if (_isOffline || !_isLoggedIn) {
+      await _loadUserPreferencesFromLocal();
+      notifyListeners();
+      return;
+    }
+
+    try {
+      final encodedUser = Uri.encodeComponent(_username);
+      final uri = Uri.parse('$_homeserver/_matrix/client/v3/user/$encodedUser/account_data/org.carpool.user_settings');
+      final response = await _client.get(
+        uri,
+        headers: {'Authorization': 'Bearer $_accessToken'},
+      );
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        final remoteTheme = data['theme_mode'] as String?;
+        final remoteSound = data['notification_sound'] as String?;
+        if (remoteTheme == 'light' || remoteTheme == 'dark') {
+          _themeMode = remoteTheme!;
+          await dbService.setSetting('theme_mode', _themeMode);
+        }
+        if (remoteSound != null && remoteSound.isNotEmpty) {
+          _notificationSound = remoteSound;
+          await dbService.setSetting('notification_sound', _notificationSound);
+        }
+        notifyListeners();
+      }
+    } catch (e) {
+      debugPrint('Error fetching user preferences from Matrix account data: $e');
+    }
+  }
+
+  /// Saves per-user preferences to local cache and Matrix account data
+  /// (`org.carpool.user_settings`) so settings follow the user across devices.
+  Future<void> saveUserPreferences({
+    String? themeMode,
+    String? notificationSound,
+  }) async {
+    if (themeMode == 'light' || themeMode == 'dark') {
+      _themeMode = themeMode!;
+      await dbService.setSetting('theme_mode', _themeMode);
+    }
+    if (notificationSound != null && notificationSound.isNotEmpty) {
+      _notificationSound = notificationSound;
+      await dbService.setSetting('notification_sound', _notificationSound);
+    }
+    notifyListeners();
+
+    if (_isOffline || !_isLoggedIn) return;
+
+    try {
+      final encodedUser = Uri.encodeComponent(_username);
+      final uri = Uri.parse('$_homeserver/_matrix/client/v3/user/$encodedUser/account_data/org.carpool.user_settings');
+      await _client.put(
+        uri,
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $_accessToken',
+        },
+        body: jsonEncode({
+          'theme_mode': _themeMode,
+          'notification_sound': _notificationSound,
+        }),
+      );
+    } catch (e) {
+      debugPrint('Error saving user preferences to Matrix account data: $e');
+    }
+  }
+
+  /// Restores a family profile and its members from an `org.carpool.family.profile` payload.
+  Future<void> _ingestFamilyProfile(String familyMatrixId, Map<String, dynamic> content) async {
+    if (familyMatrixId.isEmpty) return;
+
+    final homeLocation = content['home_location'] as Map<String, dynamic>? ?? {};
+    final lat = (homeLocation['latitude'] as num?)?.toDouble() ??
+        (content['latitude'] as num?)?.toDouble() ??
+        0.0;
+    final lng = (homeLocation['longitude'] as num?)?.toDouble() ??
+        (content['longitude'] as num?)?.toDouble() ??
+        0.0;
+    final addressText = homeLocation['address_text'] as String? ??
+        content['address_text'] as String? ??
+        '';
+    final familyName = content['family_name'] as String? ?? 'My Family';
+    final lastUpdated = content['last_updated'] as int? ?? DateTime.now().millisecondsSinceEpoch;
+
+    await dbService.insertFamily(Family(
+      matrixId: familyMatrixId,
+      familyName: familyName,
+      latitude: lat,
+      longitude: lng,
+      addressText: addressText,
+      lastUpdated: lastUpdated,
+    ));
+
+    final rawMembers = content['members'] as List<dynamic>? ?? [];
+    for (final item in rawMembers) {
+      if (item is! Map<String, dynamic>) continue;
+      final memberId = (item['member_id'] ?? item['id']) as String?;
+      if (memberId == null || memberId.isEmpty) continue;
+      final memberMap = <String, dynamic>{
+        ...item,
+        'member_id': memberId,
+        'matrix_id': familyMatrixId,
+        'name': item['name'] as String? ?? item['member_name'] as String? ?? '',
+        'member_matrix_id': item['member_matrix_id'] as String? ?? item['matrix_id'] as String? ?? '',
+      };
+      await dbService.insertFamilyMember(FamilyMember.fromMap(memberMap));
+    }
+  }
+
+  /// Fetches the signed-in user's household profile from Matrix account data
+  /// (`org.carpool.family.profile`) and restores it into local SQLite.
+  Future<void> fetchFamilyProfile() async {
+    if (_isOffline || !_isLoggedIn) return;
+
+    try {
+      final encodedUser = Uri.encodeComponent(_username);
+      final uri = Uri.parse('$_homeserver/_matrix/client/v3/user/$encodedUser/account_data/org.carpool.family.profile');
+      final response = await _client.get(
+        uri,
+        headers: {'Authorization': 'Bearer $_accessToken'},
+      );
+      if (response.statusCode == 200) {
+        final content = jsonDecode(response.body) as Map<String, dynamic>;
+        await _ingestFamilyProfile(_username, content);
+        notifyListeners();
+      }
+    } catch (e) {
+      debugPrint('Error fetching family profile from Matrix account data: $e');
+    }
+  }
+
+  /// Persists the household profile and members locally and backs them up to
+  /// Matrix account data (`org.carpool.family.profile`) so logout purge is lossless.
+  Future<void> saveFamilyProfile(Family family, List<FamilyMember> members) async {
+    await dbService.insertFamily(family);
+    for (final m in members) {
+      await dbService.insertFamilyMember(m);
+    }
+    notifyListeners();
+
+    if (_isOffline || !_isLoggedIn) return;
+
+    try {
+      final encodedUser = Uri.encodeComponent(_username);
+      final uri = Uri.parse('$_homeserver/_matrix/client/v3/user/$encodedUser/account_data/org.carpool.family.profile');
+      await _client.put(
+        uri,
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $_accessToken',
+        },
+        body: jsonEncode({
+          'family_name': family.familyName,
+          'last_updated': family.lastUpdated,
+          'home_location': {
+            'latitude': family.latitude,
+            'longitude': family.longitude,
+            'address_text': family.addressText,
+          },
+          'members': members.map((m) => m.toMap()).toList(),
+        }),
+      );
+    } catch (e) {
+      debugPrint('Error saving family profile to Matrix account data: $e');
+    }
+  }
+
+  /// Publishes this family's organization participant assignments as a room state event
+  /// (`org.carpool.org_participants`, state_key = current Matrix user ID).
+  Future<void> publishOrgParticipants(String orgId, List<OrganizationParticipant> participants) async {
+    if (_isOffline || !_isLoggedIn) return;
+
+    try {
+      final encodedUser = Uri.encodeComponent(_username);
+      final uri = Uri.parse('$_homeserver/_matrix/client/v3/rooms/$orgId/state/org.carpool.org_participants/$encodedUser');
+      await _client.put(
+        uri,
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $_accessToken',
+        },
+        body: jsonEncode({
+          'participants': participants.map((p) => p.toMap()).toList(),
+        }),
+      );
+    } catch (e) {
+      debugPrint('Error publishing organization participants: $e');
+    }
   }
 
   Future<void> login(
@@ -234,6 +448,8 @@ class MatrixService extends ChangeNotifier {
     await _rustSdkBinding?.initializeSession();
 
     await uploadKeys();
+    await fetchUserPreferences();
+    await fetchFamilyProfile();
     await fetchDevices();
     await syncJoinedRooms();
 
@@ -324,6 +540,8 @@ class MatrixService extends ChangeNotifier {
     await prefs.setString('matrix_device_id', _deviceId);
 
     await uploadKeys();
+    await fetchUserPreferences();
+    await fetchFamilyProfile();
     await fetchDevices();
     await syncJoinedRooms();
 
@@ -874,50 +1092,291 @@ class MatrixService extends ChangeNotifier {
         await flushPendingEvents();
 
         final rooms = data['rooms']?['join'] as Map<String, dynamic>? ?? {};
+        final existingSchedules = {
+          for (final s in await dbService.getSchedules()) s.scheduleId: s,
+        };
+        final existingOrgs = {
+          for (final o in await dbService.getOrganizations()) o.orgId: o,
+        };
+        final roomNames = <String, String>{};
+        final roomsWithExplicitSchedule = <String>{};
+        final locationPolicies = <String, bool>{};
+        final pendingCircles = <Map<String, String>>[];
+
+        // Pass 1: restore room names, families, organizations, and schedules (parent rows first for FKs).
+        for (final roomId in rooms.keys) {
+          final roomData = rooms[roomId] as Map<String, dynamic>;
+          final stateEvents = roomData['state']?['events'] as List<dynamic>? ?? [];
+          final timelineEvents = roomData['timeline']?['events'] as List<dynamic>? ?? [];
+
+          for (final event in [...stateEvents, ...timelineEvents]) {
+            if (event is! Map<String, dynamic>) continue;
+            final type = event['type'] as String?;
+            final content = event['content'] as Map<String, dynamic>? ?? {};
+            final stateKey = event['state_key'] as String? ?? '';
+
+            if (type == 'm.room.name') {
+              final name = content['name'] as String?;
+              if (name != null && name.isNotEmpty) {
+                roomNames[roomId] = name;
+              }
+            } else if (type == 'org.carpool.family.profile') {
+              final familyMatrixId = stateKey.isNotEmpty
+                  ? stateKey
+                  : (event['sender'] as String? ?? '');
+              await _ingestFamilyProfile(familyMatrixId, content);
+            } else if (type == 'org.carpool.organization') {
+              final orgId = (content['org_id'] as String?)?.isNotEmpty == true
+                  ? content['org_id'] as String
+                  : roomId;
+              final org = Organization(
+                orgId: orgId,
+                name: content['name'] as String? ?? roomNames[roomId] ?? 'Organization ($roomId)',
+                icalFeedUrl: content['ical_feed_url'] as String? ?? '',
+                matrixSpaceId: roomId,
+                homeserverUrl: _homeserver,
+                locationPrivacyEnforced: content['location_privacy_enforced'] == true ||
+                    existingOrgs[orgId]?.locationPrivacyEnforced == true,
+                additionalIcalFeedsJson: content['additional_ical_feeds_json'] as String? ?? '',
+              );
+              await dbService.insertOrganization(org);
+              existingOrgs[orgId] = org;
+            } else if (type == 'org.carpool.location_policy') {
+              locationPolicies[roomId] = content['location_privacy_enforced'] == true;
+            } else if (type == 'org.carpool.schedules') {
+              final schedId = stateKey.isNotEmpty ? stateKey : roomId;
+              final dest = content['destination'] as Map<String, dynamic>? ?? {};
+              final schedule = Schedule(
+                scheduleId: schedId,
+                title: content['title'] as String? ?? roomNames[roomId] ?? 'Matrix Schedule ($schedId)',
+                icalFeedUrl: content['ical_feed_url'] as String? ?? '',
+                latitude: (dest['latitude'] as num?)?.toDouble() ?? 0.0,
+                longitude: (dest['longitude'] as num?)?.toDouble() ?? 0.0,
+                addressText: dest['address_text'] as String? ?? '',
+                homeserverUrl: _homeserver,
+              );
+              await dbService.insertSchedule(schedule);
+              existingSchedules[schedId] = schedule;
+              roomsWithExplicitSchedule.add(roomId);
+            } else if (type == 'm.space.child' && stateKey.isNotEmpty) {
+              pendingCircles.add({
+                'org_id': roomId,
+                'circle_id': stateKey,
+                'name': content['name'] as String? ?? '',
+                'pickup_address': content['pickup_address'] as String? ?? '',
+              });
+            }
+          }
+        }
+
+        // Apply location privacy policies to restored organizations.
+        for (final entry in locationPolicies.entries) {
+          final org = existingOrgs[entry.key];
+          if (org != null) {
+            final updated = Organization(
+              orgId: org.orgId,
+              name: org.name,
+              icalFeedUrl: org.icalFeedUrl,
+              matrixSpaceId: org.matrixSpaceId,
+              homeserverUrl: org.homeserverUrl,
+              locationPrivacyEnforced: entry.value,
+              additionalIcalFeedsJson: org.additionalIcalFeedsJson,
+            );
+            await dbService.insertOrganization(updated);
+            existingOrgs[entry.key] = updated;
+          }
+        }
+
+        // Pass 2: restore circles, fallback schedules, participants, signups, claims, transfers, announcements, attendance, and chat.
+        for (final circleInfo in pendingCircles) {
+          final orgId = circleInfo['org_id']!;
+          if (!existingOrgs.containsKey(orgId)) continue;
+          final circleId = circleInfo['circle_id']!;
+          final circleName = circleInfo['name']!.isNotEmpty
+              ? circleInfo['name']!
+              : (roomNames[circleId] ?? 'Carpool Circle ($circleId)');
+          await dbService.insertCarpoolCircle(CarpoolCircle(
+            circleId: circleId,
+            orgId: orgId,
+            name: circleName,
+            matrixRoomId: circleId,
+            pickupAddress: circleInfo['pickup_address'] ?? '',
+          ));
+        }
 
         for (final roomId in rooms.keys) {
           final roomData = rooms[roomId] as Map<String, dynamic>;
           final stateEvents = roomData['state']?['events'] as List<dynamic>? ?? [];
           final timelineEvents = roomData['timeline']?['events'] as List<dynamic>? ?? [];
 
-          String title = 'Matrix Circle ($roomId)';
-
-          for (final event in [...stateEvents, ...timelineEvents]) {
-            final evMap = event as Map<String, dynamic>;
-            final type = evMap['type'] as String?;
-
-            if (type == 'm.room.name') {
-              final name = evMap['content']?['name'] as String?;
-              if (name != null && name.isNotEmpty) {
-                title = name;
-              }
-            } else if (type == 'org.carpool.signup') {
-              final content = evMap['content'] as Map<String, dynamic>? ?? {};
-              if (content.containsKey('member_id')) {
-                final signup = Signup(
-                  id: evMap['event_id'] as String? ?? _nextUniqueId('signup_'),
-                  scheduleId: roomId,
-                  eventTimestamp: content['event_timestamp'] as int? ?? DateTime.now().millisecondsSinceEpoch,
-                  memberId: content['member_id'] as String,
-                  role: content['role'] as String? ?? 'rider',
-                  status: content['status'] as String? ?? 'scheduled',
-                );
-                await dbService.insertSignup(signup);
-              }
+          // Only insert a fallback schedule if none exists yet (preserves real titles/coords on incremental sync).
+          if (!roomsWithExplicitSchedule.contains(roomId) && !existingSchedules.containsKey(roomId)) {
+            final fallbackOrg = existingOrgs[roomId];
+            final fallback = Schedule(
+              scheduleId: roomId,
+              title: roomNames[roomId] ?? fallbackOrg?.name ?? 'Matrix Circle ($roomId)',
+              icalFeedUrl: fallbackOrg?.icalFeedUrl ?? '',
+              latitude: 0.0,
+              longitude: 0.0,
+              addressText: roomNames[roomId] ?? fallbackOrg?.name ?? 'Matrix Room Circle',
+              homeserverUrl: _homeserver,
+            );
+            await dbService.insertSchedule(fallback);
+            existingSchedules[roomId] = fallback;
+          } else if (!roomsWithExplicitSchedule.contains(roomId) &&
+              roomNames.containsKey(roomId) &&
+              existingSchedules[roomId] != null) {
+            final prev = existingSchedules[roomId]!;
+            if (prev.title != roomNames[roomId]) {
+              final renamed = Schedule(
+                scheduleId: prev.scheduleId,
+                title: roomNames[roomId]!,
+                icalFeedUrl: prev.icalFeedUrl,
+                latitude: prev.latitude,
+                longitude: prev.longitude,
+                addressText: prev.addressText,
+                homeserverUrl: prev.homeserverUrl,
+              );
+              await dbService.insertSchedule(renamed);
+              existingSchedules[roomId] = renamed;
             }
           }
 
-          final schedule = Schedule(
-            scheduleId: roomId,
-            title: title,
-            icalFeedUrl: '',
-            latitude: 34.0415,
-            longitude: -118.4520,
-            addressText: 'Matrix Room Circle',
-            homeserverUrl: _homeserver,
-          );
-          await dbService.insertSchedule(schedule);
+          for (final event in [...stateEvents, ...timelineEvents]) {
+            if (event is! Map<String, dynamic>) continue;
+            final type = event['type'] as String?;
+            final content = event['content'] as Map<String, dynamic>? ?? {};
+            final eventId = event['event_id'] as String?;
+            final originTs = event['origin_server_ts'] as int? ?? DateTime.now().millisecondsSinceEpoch;
+
+            if (type == 'org.carpool.org_participants') {
+              final rawList = content['participants'] as List<dynamic>? ?? [];
+              for (final item in rawList) {
+                if (item is! Map<String, dynamic>) continue;
+                final memberId = item['member_id'] as String?;
+                if (memberId == null || memberId.isEmpty) continue;
+                await dbService.insertOrgParticipant(OrganizationParticipant(
+                  id: item['id'] as String? ?? '${roomId}_$memberId',
+                  orgId: item['org_id'] as String? ?? roomId,
+                  memberId: memberId,
+                  circleId: item['circle_id'] as String? ?? '',
+                ));
+              }
+            } else if (type == 'org.carpool.signup') {
+              if (content.containsKey('member_id')) {
+                final signup = Signup(
+                  id: eventId ?? _nextUniqueId('signup_'),
+                  scheduleId: roomId,
+                  eventTimestamp: content['event_timestamp'] as int? ?? originTs,
+                  memberId: content['member_id'] as String,
+                  role: content['role'] as String? ?? 'rider',
+                  status: content['status'] as String? ?? 'scheduled',
+                  seatCapacity: content['seat_capacity'] as int? ?? 4,
+                  equipmentTags: content['equipment_tags'] as String? ?? '',
+                  boosterCount: content['booster_count'] as int? ?? 0,
+                  claimedByDriverId: content['claimed_by_driver_id'] as String? ?? '',
+                  handoffPinRequired: content['handoff_pin_required'] as bool? ?? false,
+                  transferredFromDriverId: content['transferred_from_driver_id'] as String? ?? '',
+                );
+                await dbService.insertSignup(signup);
+              }
+            } else if (type == 'org.carpool.claim_ride') {
+              final passengerId = content['passenger_member_id'] as String?;
+              final driverId = content['driver_member_id'] as String?;
+              final eventTs = content['event_timestamp'] as int?;
+              if (passengerId != null && driverId != null && eventTs != null) {
+                final matches = (await dbService.getSignupsByEvent(roomId, eventTs))
+                    .where((s) => s.memberId == passengerId);
+                for (final s in matches) {
+                  await dbService.insertSignup(Signup(
+                    id: s.id,
+                    scheduleId: s.scheduleId,
+                    eventTimestamp: s.eventTimestamp,
+                    memberId: s.memberId,
+                    role: s.role,
+                    status: 'claimed',
+                    seatCapacity: s.seatCapacity,
+                    equipmentTags: s.equipmentTags,
+                    boosterCount: s.boosterCount,
+                    claimedByDriverId: driverId,
+                    handoffPinRequired: s.handoffPinRequired,
+                    handoffPin: s.handoffPin,
+                    transferredFromDriverId: s.transferredFromDriverId,
+                  ));
+                }
+              }
+            } else if (type == 'org.carpool.transfer_route') {
+              final fromDriverId = content['from_driver_id'] as String?;
+              final toDriverId = content['to_driver_id'] as String?;
+              final eventTs = content['event_timestamp'] as int?;
+              final passengerIds = (content['passenger_ids'] as List<dynamic>?)?.cast<String>();
+              if (fromDriverId != null && toDriverId != null && eventTs != null) {
+                final matches = (await dbService.getSignupsByEvent(roomId, eventTs)).where((s) =>
+                    passengerIds != null ? passengerIds.contains(s.memberId) : s.claimedByDriverId == fromDriverId);
+                for (final s in matches) {
+                  await dbService.insertSignup(Signup(
+                    id: s.id,
+                    scheduleId: s.scheduleId,
+                    eventTimestamp: s.eventTimestamp,
+                    memberId: s.memberId,
+                    role: s.role,
+                    status: 'claimed',
+                    seatCapacity: s.seatCapacity,
+                    equipmentTags: s.equipmentTags,
+                    boosterCount: s.boosterCount,
+                    claimedByDriverId: toDriverId,
+                    handoffPinRequired: s.handoffPinRequired,
+                    handoffPin: s.handoffPin,
+                    transferredFromDriverId: fromDriverId,
+                  ));
+                }
+              }
+            } else if (type == 'org.carpool.schedule_announcement' || type == 'org.carpool.urgent_alert') {
+              final title = content['title'] as String? ?? '';
+              final message = content['message'] as String? ?? '';
+              if (title.isNotEmpty || message.isNotEmpty) {
+                await dbService.insertAnnouncement(Announcement(
+                  id: eventId ?? _nextUniqueId('ann_'),
+                  scheduleId: roomId,
+                  title: title,
+                  message: message,
+                  isUrgent: type == 'org.carpool.urgent_alert' || content['is_urgent'] == true,
+                  timestamp: content['timestamp'] as int? ?? originTs,
+                ));
+              }
+            } else if (type == 'org.carpool.checkin') {
+              final memberId = content['member_id'] as String?;
+              final checkInType = content['checkin_type'] as String?;
+              if (memberId != null && checkInType != null) {
+                await dbService.insertAttendanceRecord(AttendanceRecord(
+                  id: eventId ?? _nextUniqueId('att_', suffix: '_$memberId'),
+                  scheduleId: content['schedule_id'] as String? ?? roomId,
+                  eventTimestamp: content['schedule_event_timestamp'] as int? ??
+                      content['event_timestamp'] as int? ??
+                      originTs,
+                  memberId: memberId,
+                  checkInType: checkInType,
+                  timestamp: content['event_timestamp'] as int? ?? originTs,
+                  driverId: content['driver_id'] as String? ?? event['sender'] as String? ?? '',
+                ));
+              }
+            } else if (type == 'm.room.message' && content['msgtype'] == 'm.text') {
+              final body = content['body'] as String? ?? '';
+              final sender = event['sender'] as String? ?? 'unknown';
+              if (body.isNotEmpty) {
+                await dbService.insertChatMessage(ChatMessage(
+                  id: eventId ?? _nextUniqueId('msg_'),
+                  roomId: roomId,
+                  senderId: sender,
+                  senderName: content['sender_name'] as String? ?? sender,
+                  content: body,
+                  timestamp: originTs,
+                ));
+              }
+            }
+          }
         }
+        notifyListeners();
       } else if (response.statusCode == 401) {
         await _handleUnauthorizedResponse();
       } else if (response.statusCode == 429) {
@@ -1249,7 +1708,14 @@ class MatrixService extends ChangeNotifier {
     );
     await dbService.insertAttendanceRecord(record);
 
-    await sendCheckinEvent(scheduleId, memberId, checkInType, notes: 'Driver check-in: $checkInType');
+    await sendCheckinEvent(
+      scheduleId,
+      memberId,
+      checkInType,
+      notes: 'Driver check-in: $checkInType',
+      scheduleEventTimestamp: eventTimestamp,
+      driverId: driverId,
+    );
     notifyListeners();
   }
 
@@ -1298,6 +1764,10 @@ class MatrixService extends ChangeNotifier {
     }
   }
 
+  /// Sends driver-scoped location update to `org.carpool.location_encrypted`.
+  ///
+  /// NOTE: Payload coordinates are NOT yet cryptographically encrypted to the
+  /// recipient driver's device keys; real Olm/Megolm E2EE integration is pending.
   Future<void> sendEncryptedLocation(
     String scheduleId,
     double lat,
@@ -1316,7 +1786,7 @@ class MatrixService extends ChangeNotifier {
 
     if (_isOffline || !_isLoggedIn) {
       final eventId = _nextUniqueId('pending_enc_loc_');
-      await dbService.insertPendingEvent(eventId, 'location_update', scheduleId, jsonEncode(payloadMap));
+      await dbService.insertPendingEvent(eventId, 'location_encrypted', scheduleId, jsonEncode(payloadMap));
       notifyListeners();
       return;
     }
@@ -1335,11 +1805,11 @@ class MatrixService extends ChangeNotifier {
       );
       if (res.statusCode != 200) {
         final eventId = _nextUniqueId('pending_enc_loc_');
-        await dbService.insertPendingEvent(eventId, 'location_update', scheduleId, jsonEncode(payloadMap));
+        await dbService.insertPendingEvent(eventId, 'location_encrypted', scheduleId, jsonEncode(payloadMap));
       }
     } catch (e) {
       final eventId = _nextUniqueId('pending_enc_loc_');
-      await dbService.insertPendingEvent(eventId, 'location_update', scheduleId, jsonEncode(payloadMap));
+      await dbService.insertPendingEvent(eventId, 'location_encrypted', scheduleId, jsonEncode(payloadMap));
     }
   }
 
@@ -1348,12 +1818,16 @@ class MatrixService extends ChangeNotifier {
     String memberId,
     String checkinType, {
     String? notes,
+    int? scheduleEventTimestamp,
+    String? driverId,
   }) async {
     final payloadMap = {
       'schedule_id': scheduleId,
       'member_id': memberId,
       'checkin_type': checkinType,
       'event_timestamp': DateTime.now().millisecondsSinceEpoch,
+      if (scheduleEventTimestamp != null) 'schedule_event_timestamp': scheduleEventTimestamp,
+      if (driverId != null && driverId.isNotEmpty) 'driver_id': driverId,
       'notes': notes ?? '',
     };
 
@@ -1423,9 +1897,24 @@ class MatrixService extends ChangeNotifier {
     }
   }
 
+  Future<void>? _activeFlush;
+
   Future<void> flushPendingEvents() async {
     if (_isOffline || !_isLoggedIn) return;
+    if (_activeFlush != null) {
+      await _activeFlush;
+      return;
+    }
+    final flush = _runFlushPendingEvents();
+    _activeFlush = flush;
+    try {
+      await flush;
+    } finally {
+      _activeFlush = null;
+    }
+  }
 
+  Future<void> _runFlushPendingEvents() async {
     final pendingEvents = await dbService.getPendingEvents();
     if (pendingEvents.isEmpty) return;
 
@@ -1436,12 +1925,26 @@ class MatrixService extends ChangeNotifier {
       final String payloadJson = event['payload_json'] as String;
 
       try {
-        final txnId = _nextUniqueId('m');
-        String matrixEventType = 'org.carpool.alert';
-        if (eventType == 'location_update') {
-          matrixEventType = 'org.carpool.location';
-        } else if (eventType == 'signup') {
-          matrixEventType = 'org.carpool.signup';
+        // Reuse the queued event ID as the Matrix txnId for idempotent retries.
+        final txnId = Uri.encodeComponent(id);
+        final String matrixEventType;
+        switch (eventType) {
+          case 'location_update':
+            matrixEventType = 'org.carpool.location';
+            break;
+          case 'location_encrypted':
+            matrixEventType = 'org.carpool.location_encrypted';
+            break;
+          case 'signup':
+            matrixEventType = 'org.carpool.signup';
+            break;
+          case 'checkin':
+            matrixEventType = 'org.carpool.checkin';
+            break;
+          case 'delay_alert':
+          default:
+            matrixEventType = 'org.carpool.alert';
+            break;
         }
 
         final uri = Uri.parse('$_homeserver/_matrix/client/v3/rooms/$scheduleId/send/$matrixEventType/$txnId');
@@ -1474,6 +1977,8 @@ class MatrixService extends ChangeNotifier {
     _isCurrentDeviceVerified = false;
     _currentDeviceFingerprint = '';
     _deviceKeys = null;
+    _themeMode = 'light';
+    _notificationSound = 'Default';
 
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('matrix_access_token');
@@ -1742,6 +2247,8 @@ class MatrixService extends ChangeNotifier {
           },
           body: jsonEncode({
             'via': [Uri.parse(_homeserver).host],
+            'name': circleName,
+            'pickup_address': pickupAddress,
           }),
         );
       }

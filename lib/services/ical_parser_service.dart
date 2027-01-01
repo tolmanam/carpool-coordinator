@@ -40,6 +40,7 @@ class IcalParserService {
     String? summary;
     DateTime? dtStart;
     DateTime? dtEnd;
+    String? rrule;
 
     bool inEvent = false;
 
@@ -53,6 +54,7 @@ class IcalParserService {
         summary = null;
         dtStart = null;
         dtEnd = null;
+        rrule = null;
       } else if (line == 'END:VEVENT') {
         inEvent = false;
         if (summary != null && dtStart != null) {
@@ -68,16 +70,25 @@ class IcalParserService {
             endTime: endTime,
           ));
 
-          for (var week = 1; week <= 3; week++) {
-            final nextStart = dtStart.add(Duration(days: 7 * week));
-            final nextEnd = dtEnd != null ? dtEnd.add(Duration(days: 7 * week)) : nextStart.add(const Duration(hours: 1));
-            events.add(LocalIcalEvent(
-              id: '${eventId}_wk$week',
-              scheduleId: scheduleId,
-              title: summary,
-              startTime: nextStart.millisecondsSinceEpoch,
-              endTime: nextEnd.millisecondsSinceEpoch,
-            ));
+          // Expand RRULE:FREQ=WEEKLY when explicitly present (never fabricate repeats otherwise).
+          if (rrule != null && rrule.contains('FREQ=WEEKLY')) {
+            final countMatch = RegExp(r'COUNT=(\d+)').firstMatch(rrule);
+            final totalOccurrences = countMatch != null
+                ? int.parse(countMatch.group(1)!)
+                : 4; // Cap unbounded weekly series to 4 occurrences (base + 3 weeks)
+            for (var week = 1; week < totalOccurrences; week++) {
+              final nextStart = dtStart.add(Duration(days: 7 * week));
+              final nextEnd = dtEnd != null
+                  ? dtEnd.add(Duration(days: 7 * week))
+                  : nextStart.add(const Duration(hours: 1));
+              events.add(LocalIcalEvent(
+                id: '${eventId}_wk$week',
+                scheduleId: scheduleId,
+                title: summary,
+                startTime: nextStart.millisecondsSinceEpoch,
+                endTime: nextEnd.millisecondsSinceEpoch,
+              ));
+            }
           }
         }
       } else if (inEvent) {
@@ -89,6 +100,8 @@ class IcalParserService {
           dtStart = _parseIcalDateTime(line);
         } else if (line.startsWith('DTEND')) {
           dtEnd = _parseIcalDateTime(line);
+        } else if (line.startsWith('RRULE:')) {
+          rrule = line.substring(6).trim().toUpperCase();
         }
       }
     }

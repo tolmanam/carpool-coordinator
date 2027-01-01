@@ -35,44 +35,42 @@ class CarpoolApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Carpool Coordinator',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF1D4ED8),
-          brightness: Brightness.light,
-        ),
-        cardTheme: CardThemeData(
-          elevation: 2,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
+    return Consumer<MatrixService>(
+      builder: (context, matrix, _) {
+        final themeMode = matrix.themeMode == 'dark' ? ThemeMode.dark : ThemeMode.light;
+        return MaterialApp(
+          title: 'Carpool Coordinator',
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            useMaterial3: true,
+            colorScheme: ColorScheme.fromSeed(
+              seedColor: const Color(0xFF1D4ED8),
+              brightness: Brightness.light,
+            ),
+            cardTheme: CardThemeData(
+              elevation: 2,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+              ),
+            ),
           ),
-        ),
-      ),
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF1D4ED8),
-          brightness: Brightness.dark,
-        ),
-        cardTheme: CardThemeData(
-          elevation: 2,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
+          darkTheme: ThemeData(
+            useMaterial3: true,
+            colorScheme: ColorScheme.fromSeed(
+              seedColor: const Color(0xFF1D4ED8),
+              brightness: Brightness.dark,
+            ),
+            cardTheme: CardThemeData(
+              elevation: 2,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+              ),
+            ),
           ),
-        ),
-      ),
-      themeMode: ThemeMode.system,
-      home: Consumer<MatrixService>(
-        builder: (context, matrix, _) {
-          if (matrix.isLoggedIn) {
-            return const MainTabScreen();
-          }
-          return const LoginScreen();
-        },
-      ),
+          themeMode: themeMode,
+          home: matrix.isLoggedIn ? const MainTabScreen() : const LoginScreen(),
+        );
+      },
     );
   }
 }

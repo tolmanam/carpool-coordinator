@@ -115,30 +115,22 @@ The generated APK will be located at `build/app/outputs/flutter-apk/app-release.
 
 For a detailed technical breakdown of deliverable features, user story mappings, and test status across all project phases, see the [Detailed Technical Roadmap (`docs/ROADMAP.md`)](docs/ROADMAP.md).
 
-- [x] **Phase 1: Flutter Rework & Local Storage**
-  - Migrated core application architecture to Flutter and Dart using Provider and `sqflite`.
-- [x] **Phase 2: Local iCal Parser & TSP Route Optimizer**
-  - RFC 5545 iCal feed parser and greedy Traveling Salesperson Problem (TSP) route optimizer with Haversine distance.
-- [x] **Phase 3: User Stories & Test Coverage**
-  - Added unit/widget tests for all user stories including driver replacements and participant cancellations.
-- [x] **Phase 4: Native Matrix SDK Bindings (E2EE Megolm)**
-  - Implemented `MatrixRustSdkBinding` architecture with graceful REST fallback and Web FFI conditional loading.
-- [x] **Phase 5: Background Location Streaming & Push Notifications**
-  - Implemented `BackgroundStreamingService` with simulated GPS progression and Matrix Push Gateway pusher registration.
-- [x] **Phase 6: Advanced Family Administration & Privacy Enhancements**
-  - **Co-Parenting Support**: Multi-household schedule-dependent pickup addresses and custody schedule route integration (US-108).
-  - **Location Privacy Controls**: Data minimization restricting exact child coordinate exposure exclusively to assigned drivers during active commutes (US-109).
-  - **Child Safety & Medical Attributes**: Booster/car seat indicators and emergency medical/allergy notes visible on driver route interface (US-110).
-  - **Hand-off Verification**: Real-time arrival/pickup check-in confirmations and status broadcasts (US-111).
-  - **Delegated Helpers**: Scoped temporary driver access for babysitters and grandparents without family admin permissions (US-112).
-  - **Schedule Conflict Detection**: Automatic conflict highlighting across overlapping multi-child circles (US-113).
-- [x] **Phase 7: Advanced Driver Safety, Liability & Social Dynamics**
-  - Pre-drive route impact preview and max detour threshold calculation (US-208).
-  - Priority seat allocation rules and objective capacity capping (US-209).
-  - Driver credential storage (license & insurance attestation) and organization liability agreement (US-210).
-  - Child safety seat / equipment verification matching (US-211).
-  - Secure pickup and drop-off child handoff verification with parent PIN (US-212).
-  - Emergency route handoff and passenger segment transfer protocol (US-213).
+- [x] **Phase 1: Local-First Core & Database Architecture**
+  - Migrated core application architecture to Flutter and Dart using Provider and `sqflite` (local SQLite; at-rest encryption not yet implemented).
+- [ ] **Phase 2: Local iCal Parser & TSP Route Optimizer** *(Partial)*
+  - Basic `VEVENT` parser (RFC 5545 `RRULE` parsing not yet implemented) and greedy TSP route optimizer with Haversine distance.
+- [ ] **Phase 3: User Stories & Test Coverage** *(Partial)*
+  - Unit/widget tests exist across `test/`; see `docs/USER_STORIES.md` for accurate status of each story and remaining gaps.
+- [ ] **Phase 4: Native Matrix SDK Bindings (E2EE Megolm)** *(Stubbed)*
+  - `MatrixRustSdkBinding` defines a Dart abstraction with a base64 fallback stub; real native `matrix-rust-sdk` Olm/Megolm FFI encryption is not yet integrated.
+- [ ] **Phase 5: Background Location Streaming & Push Notifications** *(Simulated)*
+  - `BackgroundStreamingService` simulates periodic GPS progression and registers a Matrix Push Gateway pusher (`/_matrix/client/v3/pushers/set`).
+- [ ] **Phase 6: Advanced Family Administration & Privacy Enhancements** *(Partial)*
+  - Data models and core helpers exist for co-parenting custody schedules (US-108), booster/medical notes (US-110), check-in events (US-111), delegated helper flags (US-112), and schedule conflict detection (US-113). UI editors and driver-only E2EE coordinate restriction (US-109) remain incomplete.
+- [ ] **Phase 7: Organization Coordinator Tools & Leadership Delegation** *(Partial)*
+  - Matrix space/circle creation, privacy policy state toggle, announcements/urgent alerts, attendance records, and `m.room.power_levels` updates exist. Real QR rendering, multi-iCal feed sync, and full multi-schedule UI remain pending.
+- [ ] **Phase 8: Advanced Driver Safety, Liability & Social Dynamics** *(Partial)*
+  - Detour impact math (US-208), ride request/claim workflow (US-209), optional credential fields (US-210), booster flag checks (US-211), handoff PIN verification (US-212), and segment transfer API (US-213) exist; automated policy enforcement and segment-transfer UI remain incomplete.
 - [x] **Phase 9: Matrix Login & Security Key Verification**
   - **Cinny & Element Aligned Login**: Automatic homeserver discovery preserving host and port (`@alice:synapse.local:8448` -> `https://synapse.local:8448`), custom homeserver toggle, debounced dynamic login flow discovery (`m.login.password`, `m.login.sso`), and SSO identity provider buttons.
   - **Cryptographic Device Verification**: Real Matrix Secret Storage (SSSS, MSC1946 / MSC2366) supporting standard 48-character Base58 recovery keys and PBKDF2-HMAC-SHA512 passphrase derivation via `compute`.

@@ -12,7 +12,10 @@ import 'active_route_screen.dart';
 import 'onboarding_screen.dart';
 
 class ScheduleScreen extends StatefulWidget {
-  const ScheduleScreen({super.key});
+  /// Optionally controls whether the filter window pane starts open.
+  final bool initialShowFilters;
+
+  const ScheduleScreen({super.key, this.initialShowFilters = false});
 
   @override
   State<ScheduleScreen> createState() => _ScheduleScreenState();
@@ -20,15 +23,26 @@ class ScheduleScreen extends StatefulWidget {
 
 class _ScheduleScreenState extends State<ScheduleScreen> {
   bool _isLoading = true;
+  late bool _showFilterPane;
+
+  List<Schedule> _schedules = [];
+  Map<String, Schedule> _scheduleById = {};
   List<LocalIcalEvent> _events = [];
   List<Signup> _signups = [];
   List<FamilyMember> _members = [];
+  Map<String, FamilyMember> _memberById = {};
+  List<OrganizationParticipant> _orgParticipants = [];
   List<Announcement> _announcements = [];
-  Schedule? _activeSchedule;
+
+  final Set<String> _selectedScheduleIds = {};
+  final Set<String> _selectedMemberIds = {};
+  final Set<String> _knownScheduleIds = {};
+  final Set<String> _knownMemberIds = {};
 
   @override
   void initState() {
     super.initState();
+    _showFilterPane = widget.initialShowFilters;
     _loadData();
   }
 
@@ -36,36 +50,111 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     final db = Provider.of<DatabaseService>(context, listen: false);
 
     final schedules = await db.getSchedules();
-    List<LocalIcalEvent> events = [];
-    List<Signup> signups = [];
-
-    if (schedules.isNotEmpty) {
-      _activeSchedule = schedules.first;
-      events = await db.getIcalEvents(_activeSchedule!.scheduleId);
-      signups = await db.getSignups(_activeSchedule!.scheduleId);
-      final anns = await db.getAnnouncements(_activeSchedule!.scheduleId);
-      if (mounted) setState(() => _announcements = anns);
-    } else {
-      _activeSchedule = null;
-    }
-
+    final events = await db.getAllIcalEvents();
+    final signups = await db.getAllSignups();
+    final anns = await db.getAllAnnouncements();
     final members = await db.getAllFamilyMembers();
+    final orgParticipants = await db.getAllOrgParticipants();
 
     if (mounted) {
       setState(() {
+        _schedules = schedules;
+        _scheduleById = {for (final s in schedules) s.scheduleId: s};
         _events = events;
         _signups = signups;
+        _announcements = anns;
         _members = members;
+        _memberById = {for (final m in members) m.memberId: m};
+        _orgParticipants = orgParticipants;
+
+        // Default newly discovered schedules/participants to checked while preserving user toggles.
+        final currentSchedIds = schedules.map((s) => s.scheduleId).toSet();
+        for (final id in currentSchedIds) {
+          if (!_knownScheduleIds.contains(id)) {
+            _selectedScheduleIds.add(id);
+          }
+        }
+        _selectedScheduleIds.removeWhere((id) => !currentSchedIds.contains(id));
+        _knownScheduleIds
+          ..clear()
+          ..addAll(currentSchedIds);
+
+        final currentMemberIds = members.map((m) => m.memberId).toSet();
+        for (final id in currentMemberIds) {
+          if (!_knownMemberIds.contains(id)) {
+            _selectedMemberIds.add(id);
+          }
+        }
+        _selectedMemberIds.removeWhere((id) => !currentMemberIds.contains(id));
+        _knownMemberIds
+          ..clear()
+          ..addAll(currentMemberIds);
+
         _isLoading = false;
       });
     }
   }
 
+  /// Returns all participant memberIds linked to [event]:
+  /// org participants for its schedule, plus rider AND driver signups for this occurrence.
+  Set<String> _participantsForEvent(LocalIcalEvent event) {
+    final ids = <String>{};
+    for (final op in _orgParticipants) {
+      if (op.orgId == event.scheduleId) {
+        ids.add(op.memberId);
+      }
+    }
+    for (final s in _signups) {
+      if (s.scheduleId == event.scheduleId &&
+          s.eventTimestamp == event.startTime &&
+          s.status != 'canceled') {
+        ids.add(s.memberId);
+      }
+    }
+    return ids;
+  }
+
+  bool get _hasActiveFilters {
+    final allScheds = _schedules.every((s) => _selectedScheduleIds.contains(s.scheduleId));
+    final allMembers = _members.every((m) => _selectedMemberIds.contains(m.memberId));
+    return !allScheds || !allMembers;
+  }
+
+  List<LocalIcalEvent> _getVisibleEvents() {
+    final allMembersSelected = _members.isEmpty ||
+        _members.every((m) => _selectedMemberIds.contains(m.memberId));
+
+    return _events.where((event) {
+      if (!_selectedScheduleIds.contains(event.scheduleId)) return false;
+      if (allMembersSelected) return true;
+      final eventParticipants = _participantsForEvent(event);
+      return eventParticipants.any(_selectedMemberIds.contains);
+    }).toList();
+  }
+
+  List<Announcement> _getVisibleAnnouncements() {
+    return _announcements
+        .where((ann) => _selectedScheduleIds.contains(ann.scheduleId))
+        .toList();
+  }
+
+  void _selectAllFilters() {
+    setState(() {
+      _selectedScheduleIds
+        ..clear()
+        ..addAll(_schedules.map((s) => s.scheduleId));
+      _selectedMemberIds
+        ..clear()
+        ..addAll(_members.map((m) => m.memberId));
+    });
+  }
+
   void _handleSendAnnouncementDialog() {
-    if (_activeSchedule == null) return;
+    if (_schedules.isEmpty) return;
 
     final titleController = TextEditingController();
     final messageController = TextEditingController();
+    String targetScheduleId = _schedules.first.scheduleId;
     bool isUrgent = false;
 
     showDialog(
@@ -78,6 +167,22 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
               content: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  if (_schedules.length > 1) ...[
+                    DropdownButtonFormField<String>(
+                      initialValue: targetScheduleId,
+                      decoration: const InputDecoration(
+                        labelText: 'Activity / Schedule',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: _schedules
+                          .map((s) => DropdownMenuItem(value: s.scheduleId, child: Text(s.title)))
+                          .toList(),
+                      onChanged: (v) {
+                        if (v != null) setDialogState(() => targetScheduleId = v);
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                  ],
                   TextField(
                     controller: titleController,
                     decoration: const InputDecoration(
@@ -117,7 +222,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                     if (title.isNotEmpty && msg.isNotEmpty) {
                       final matrix = Provider.of<MatrixService>(context, listen: false);
                       await matrix.sendScheduleAnnouncement(
-                        _activeSchedule!.scheduleId,
+                        targetScheduleId,
                         title,
                         msg,
                         isUrgent: isUrgent,
@@ -149,127 +254,160 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     );
   }
 
+  Future<FamilyMember?> _pickParticipant(
+    String title,
+    List<FamilyMember> candidates,
+    Set<String> signedUpIds,
+    String activeLabel,
+  ) {
+    return showDialog<FamilyMember>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: candidates.map((m) {
+            final isSignedUp = signedUpIds.contains(m.memberId);
+            return ListTile(
+              leading: Icon(isSignedUp ? Icons.check_circle : Icons.person_outline,
+                  color: isSignedUp ? Colors.green : null),
+              title: Text(m.name),
+              subtitle: Text(isSignedUp ? activeLabel : 'Tap to sign up'),
+              onTap: () => Navigator.pop(ctx, m),
+            );
+          }).toList(),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, null), child: const Text('Cancel')),
+        ],
+      ),
+    );
+  }
+
+  List<FamilyMember> _childCandidates(MatrixService matrix) {
+    final children = _members.where((m) => m.role == 'child' || !m.isAdult).toList();
+    if (children.isNotEmpty) return children;
+    return [
+      FamilyMember(
+        memberId: 'child_${matrix.username}',
+        matrixId: matrix.username,
+        name: 'Child',
+        role: 'child',
+        isAdult: false,
+      ),
+    ];
+  }
+
+  List<FamilyMember> _driverCandidates(MatrixService matrix) {
+    final drivers = _members.where((m) => m.role == 'parent' || m.canDrive).toList();
+    if (drivers.isNotEmpty) return drivers;
+    return [
+      FamilyMember(
+        memberId: 'parent_${matrix.username}',
+        matrixId: matrix.username,
+        name: matrix.username,
+        role: 'parent',
+        isAdult: true,
+        canDrive: true,
+      ),
+    ];
+  }
+
   void _toggleRide(LocalIcalEvent event) async {
     final db = Provider.of<DatabaseService>(context, listen: false);
     final matrix = Provider.of<MatrixService>(context, listen: false);
 
-    final childMember = _members.firstWhere(
-      (m) => m.role == 'child',
-      orElse: () => FamilyMember(
-        memberId: 'child_${matrix.username}',
-        matrixId: matrix.username,
-        name: 'Alex',
-        role: 'child',
-      ),
-    );
+    final matchedSignups = _signups
+        .where((s) => s.scheduleId == event.scheduleId && s.eventTimestamp == event.startTime)
+        .toList();
+    final children = _childCandidates(matrix);
+    FamilyMember childMember;
+    if (children.length == 1) {
+      childMember = children.first;
+    } else {
+      final ridingIds = matchedSignups
+          .where((s) => s.role == 'rider' && s.status != 'canceled')
+          .map((s) => s.memberId)
+          .toSet();
+      final picked = await _pickParticipant(
+        'Select Child for Ride',
+        children,
+        ridingIds,
+        'Registered (tap to cancel)',
+      );
+      if (picked == null) return;
+      childMember = picked;
+    }
 
-    final existingRiderSignup = _signups.any(
-      (s) =>
-          s.eventTimestamp == event.startTime &&
-          s.memberId == childMember.memberId &&
-          s.role == 'rider',
+    final existingRiderSignup = matchedSignups.any(
+      (s) => s.memberId == childMember.memberId && s.role == 'rider' && s.status != 'canceled',
     );
 
     if (existingRiderSignup) {
-      await db.deleteSignup(_activeSchedule!.scheduleId, event.startTime, childMember.memberId);
+      await db.deleteSignup(event.scheduleId, event.startTime, childMember.memberId);
     } else {
-      final matchedSignups = _signups.where((s) => s.eventTimestamp == event.startTime).toList();
-      final driverSignup = matchedSignups.where((s) => s.role == 'driver').firstOrNull;
+      final driverSignup = matchedSignups
+          .where((s) => s.role == 'driver' && s.status != 'canceled')
+          .firstOrNull;
 
-      // Check driver booster capacity if booster seat is required
-      if (driverSignup != null && childMember.requiresBoosterSeat) {
-        final driverMember = _members.firstWhere((m) => m.memberId == driverSignup.memberId, orElse: () => FamilyMember(memberId: '', matrixId: '', name: '', role: 'parent'));
-        if (!driverMember.supportsBoosterSeats) {
+      // Enforce driver vehicle seat capacity (US-206) and booster seat support (US-211)
+      if (driverSignup != null) {
+        final existingRiderCount = matchedSignups
+            .where((s) => s.role == 'rider' && s.status != 'canceled')
+            .length;
+        if (existingRiderCount >= driverSignup.seatCapacity) {
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('Vehicle does not support required booster seats.'),
+              SnackBar(
+                content: Text('Vehicle is full (${driverSignup.seatCapacity}/${driverSignup.seatCapacity} seats taken).'),
                 backgroundColor: Colors.redAccent,
               ),
             );
           }
           return;
         }
+
+        if (childMember.requiresBoosterSeat) {
+          final driverMember = _memberById[driverSignup.memberId] ??
+              FamilyMember(memberId: '', matrixId: '', name: '', role: 'parent');
+          final usedBoosters = matchedSignups
+              .where((s) => s.role == 'rider' && s.status != 'canceled')
+              .fold<int>(0, (sum, s) => sum + s.boosterCount);
+          if (!driverMember.supportsBoosterSeats || usedBoosters + 1 > driverMember.boosterCapacity) {
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('Vehicle does not have capacity for required booster seats.'),
+                  backgroundColor: Colors.redAccent,
+                ),
+              );
+            }
+            return;
+          }
+        }
       }
 
       String equipmentTags = '';
       int boosterCount = childMember.requiresBoosterSeat ? 1 : 0;
       bool reqPin = false;
+      String handoffPin = '';
 
       if (mounted) {
-        final equipController = TextEditingController();
         final dialogRes = await showDialog<Map<String, dynamic>>(
           context: context,
-          builder: (ctx) {
-            int boosterVal = boosterCount;
-            bool pinReq = false;
-            return StatefulBuilder(
-              builder: (context, setDialogState) {
-                return AlertDialog(
-                  title: const Text('Ride Details & Logistics'),
-                  content: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      TextField(
-                        controller: equipController,
-                        decoration: const InputDecoration(
-                          labelText: 'Equipment / Cargo Tags (e.g. gear bag, cello)',
-                          border: OutlineInputBorder(),
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      Row(
-                        children: [
-                          const Text('Booster Seats Required: '),
-                          DropdownButton<int>(
-                            value: boosterVal,
-                            items: [0, 1, 2, 3]
-                                .map((b) => DropdownMenuItem(value: b, child: Text('$b')))
-                                .toList(),
-                            onChanged: (v) {
-                              if (v != null) setDialogState(() => boosterVal = v);
-                            },
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      CheckboxListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text('Request PIN Verification for Handoff'),
-                        subtitle: const Text('Requires driver to verify PIN at pickup/dropoff'),
-                        value: pinReq,
-                        onChanged: (v) {
-                          if (v != null) setDialogState(() => pinReq = v);
-                        },
-                      ),
-                    ],
-                  ),
-                  actions: [
-                    TextButton(onPressed: () => Navigator.pop(ctx, null), child: const Text('Cancel')),
-                    ElevatedButton(
-                      onPressed: () => Navigator.pop(ctx, {
-                        'equipment': equipController.text.trim(),
-                        'booster': boosterVal,
-                        'pin_required': pinReq,
-                      }),
-                      child: const Text('Confirm Ride Request'),
-                    ),
-                  ],
-                );
-              },
-            );
-          },
+          builder: (_) => _RideDetailsDialog(initialBoosterCount: boosterCount),
         );
 
         if (dialogRes == null) return;
         equipmentTags = dialogRes['equipment'] as String? ?? '';
         boosterCount = dialogRes['booster'] as int? ?? boosterCount;
         reqPin = dialogRes['pin_required'] as bool? ?? false;
+        handoffPin = dialogRes['handoff_pin'] as String? ?? '';
       }
 
       final status = driverSignup != null ? 'claimed' : 'requested';
       await matrix.sendSignup(
-        _activeSchedule!.scheduleId,
+        event.scheduleId,
         childMember.memberId,
         'rider',
         status,
@@ -278,7 +416,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
         boosterCount: boosterCount,
         claimedByDriverId: driverSignup?.memberId ?? '',
         handoffPinRequired: reqPin,
-        handoffPin: reqPin ? '1234' : '',
+        handoffPin: handoffPin,
       );
     }
 
@@ -287,33 +425,47 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
 
   void _claimRideForPassenger(LocalIcalEvent event, Signup passengerSignup) async {
     final matrix = Provider.of<MatrixService>(context, listen: false);
-    final parentMember = _members.firstWhere(
-      (m) => m.role == 'parent' || m.canDrive,
-      orElse: () => FamilyMember(
-        memberId: 'parent_${matrix.username}',
-        matrixId: matrix.username,
-        name: matrix.username,
-        role: 'parent',
-      ),
-    );
+    final schedule = _scheduleById[event.scheduleId];
+    final parentMember = _driverCandidates(matrix).first;
 
-    // US-208 Detour Threshold Preview Check
-    final family = await Provider.of<DatabaseService>(context, listen: false).getFamily(parentMember.matrixId) ??
-        Family(matrixId: parentMember.matrixId, familyName: 'Local Family', latitude: 34.0522, longitude: -118.2437, addressText: 'Home', lastUpdated: 0);
+    // US-208 Detour Threshold Preview Check using real passenger location
+    final db = Provider.of<DatabaseService>(context, listen: false);
+    final driverFamily = await db.getFamily(parentMember.matrixId);
+    final passengerMember = _memberById[passengerSignup.memberId];
+    final passengerFamily =
+        passengerMember != null ? await db.getFamily(passengerMember.matrixId) : null;
 
-    final driverHome = LocationCoord(latitude: family.latitude, longitude: family.longitude, memberId: parentMember.memberId);
-    final dest = LocationCoord(latitude: _activeSchedule?.latitude ?? 34.0415, longitude: _activeSchedule?.longitude ?? -118.4520, memberId: 'dest');
-    final candidate = LocationCoord(latitude: family.latitude + 0.01, longitude: family.longitude + 0.01, memberId: passengerSignup.memberId);
-
-    final impact = RouteOptimizerService.calculateDetourImpact(
-      driverHome: driverHome,
-      destination: dest,
-      existingRiders: [],
-      candidateRider: candidate,
-    );
-
-    final timeDelta = impact['time_delta_minutes'] as int;
+    int? timeDelta;
     final maxDetour = parentMember.maxDetourMinutes;
+    if (driverFamily != null &&
+        passengerMember != null &&
+        passengerFamily != null &&
+        schedule != null &&
+        !(driverFamily.latitude == 0.0 && driverFamily.longitude == 0.0) &&
+        !(passengerFamily.latitude == 0.0 && passengerFamily.longitude == 0.0)) {
+      final driverHome = LocationCoord(
+        latitude: driverFamily.latitude,
+        longitude: driverFamily.longitude,
+        memberId: parentMember.memberId,
+      );
+      final dest = LocationCoord(
+        latitude: schedule.latitude,
+        longitude: schedule.longitude,
+        memberId: 'dest',
+      );
+      final candidate = RouteOptimizerService.resolveRiderLocation(
+        member: passengerMember,
+        family: passengerFamily,
+        eventTimestamp: event.startTime,
+      );
+      final impact = RouteOptimizerService.calculateDetourImpact(
+        driverHome: driverHome,
+        destination: dest,
+        existingRiders: [],
+        candidateRider: candidate,
+      );
+      timeDelta = impact['time_delta_minutes'] as int;
+    }
 
     if (mounted) {
       final confirm = await showDialog<bool>(
@@ -324,11 +476,19 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('Estimated Detour Time: +$timeDelta mins'),
-              Text('Driver Max Detour Limit: $maxDetour mins'),
-              if (timeDelta > maxDetour) ...[
-                const SizedBox(height: 8),
-                const Text('Warning: This pickup exceeds your set detour threshold!', style: TextStyle(color: Colors.red, fontWeight: FontWeight.bold)),
+              if (timeDelta != null) ...[
+                Text('Estimated Detour Time: +$timeDelta mins'),
+                Text('Driver Max Detour Limit: $maxDetour mins'),
+                if (timeDelta > maxDetour) ...[
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Warning: This pickup exceeds your set detour threshold!',
+                    style: TextStyle(color: Colors.red, fontWeight: FontWeight.bold),
+                  ),
+                ],
+              ] else ...[
+                const Text('Pickup or driver coordinates are unavailable; detour estimate skipped.'),
+                Text('Driver Max Detour Limit: $maxDetour mins'),
               ],
             ],
           ),
@@ -343,7 +503,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     }
 
     await matrix.claimPassengerRide(
-      _activeSchedule!.scheduleId,
+      event.scheduleId,
       event.startTime,
       passengerSignup.memberId,
       parentMember.memberId,
@@ -355,25 +515,34 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     final db = Provider.of<DatabaseService>(context, listen: false);
     final matrix = Provider.of<MatrixService>(context, listen: false);
 
-    final parentMember = _members.firstWhere(
-      (m) => m.role == 'parent',
-      orElse: () => FamilyMember(
-        memberId: 'parent_${matrix.username}',
-        matrixId: matrix.username,
-        name: matrix.username,
-        role: 'parent',
-      ),
-    );
+    final matchedSignups = _signups
+        .where((s) => s.scheduleId == event.scheduleId && s.eventTimestamp == event.startTime)
+        .toList();
+    final drivers = _driverCandidates(matrix);
+    FamilyMember parentMember;
+    if (drivers.length == 1) {
+      parentMember = drivers.first;
+    } else {
+      final drivingIds = matchedSignups
+          .where((s) => s.role == 'driver' && s.status != 'canceled')
+          .map((s) => s.memberId)
+          .toSet();
+      final picked = await _pickParticipant(
+        'Select Driver',
+        drivers,
+        drivingIds,
+        'Committed to drive (tap to cancel)',
+      );
+      if (picked == null) return;
+      parentMember = picked;
+    }
 
-    final existingDriverSignup = _signups.any(
-      (s) =>
-          s.eventTimestamp == event.startTime &&
-          s.memberId == parentMember.memberId &&
-          s.role == 'driver',
+    final existingDriverSignup = matchedSignups.any(
+      (s) => s.memberId == parentMember.memberId && s.role == 'driver' && s.status != 'canceled',
     );
 
     if (existingDriverSignup) {
-      await db.deleteSignup(_activeSchedule!.scheduleId, event.startTime, parentMember.memberId);
+      await db.deleteSignup(event.scheduleId, event.startTime, parentMember.memberId);
     } else {
       int selectedCapacity = 4;
       if (mounted) {
@@ -384,7 +553,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
             return StatefulBuilder(
               builder: (context, setDialogState) {
                 return AlertDialog(
-                  title: const Text('Volunteer as Driver'),
+                  title: Text('Volunteer as Driver (${parentMember.name})'),
                   content: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -424,24 +593,487 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
           },
         );
 
-        if (capacityResult == null) return; // User cancelled dialog
+        if (capacityResult == null) return;
         selectedCapacity = capacityResult;
       }
 
-      await db.insertSignup(
-        Signup(
-          id: 'signup_${DateTime.now().millisecondsSinceEpoch}',
-          scheduleId: _activeSchedule!.scheduleId,
-          eventTimestamp: event.startTime,
-          memberId: parentMember.memberId,
-          role: 'driver',
-          status: 'scheduled',
-          seatCapacity: selectedCapacity,
-        ),
+      await matrix.sendSignup(
+        event.scheduleId,
+        parentMember.memberId,
+        'driver',
+        'scheduled',
+        event.startTime,
+        seatCapacity: selectedCapacity,
       );
     }
 
     await _loadData();
+  }
+
+  Widget _buildFilterPane(ThemeData theme) {
+    return Material(
+      color: theme.colorScheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        side: BorderSide(color: theme.colorScheme.outlineVariant),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 4,
+            children: [
+              Text(
+                'Filters',
+                style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.bold),
+              ),
+              if (_hasActiveFilters)
+                TextButton(
+                  onPressed: _selectAllFilters,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                  ),
+                  child: const Text('Select All'),
+                ),
+            ],
+          ),
+          const Divider(height: 12),
+          Text('Activities', style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.bold)),
+          if (_schedules.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 4),
+              child: Text('No activities', style: TextStyle(fontSize: 12)),
+            )
+          else
+            ..._schedules.map((sched) {
+              return CheckboxListTile(
+                key: ValueKey('filter_schedule_${sched.scheduleId}'),
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: Text(sched.title, style: const TextStyle(fontSize: 13)),
+                value: _selectedScheduleIds.contains(sched.scheduleId),
+                onChanged: (checked) {
+                  setState(() {
+                    if (checked == true) {
+                      _selectedScheduleIds.add(sched.scheduleId);
+                    } else {
+                      _selectedScheduleIds.remove(sched.scheduleId);
+                    }
+                  });
+                },
+              );
+            }),
+          const SizedBox(height: 8),
+          Text('Participants & Drivers', style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.bold)),
+          if (_members.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 4),
+              child: Text('No family members added', style: TextStyle(fontSize: 12)),
+            )
+          else
+            ..._members.map((member) {
+              final roleLabel = member.canDrive ? 'Driver' : (member.isAdult ? 'Adult' : 'Child');
+              return CheckboxListTile(
+                key: ValueKey('filter_member_${member.memberId}'),
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: Text(member.name, style: const TextStyle(fontSize: 13)),
+                subtitle: Text(roleLabel, style: const TextStyle(fontSize: 11)),
+                value: _selectedMemberIds.contains(member.memberId),
+                onChanged: (checked) {
+                  setState(() {
+                    if (checked == true) {
+                      _selectedMemberIds.add(member.memberId);
+                    } else {
+                      _selectedMemberIds.remove(member.memberId);
+                    }
+                  });
+                },
+              );
+            }),
+        ],
+      ),
+      ),
+    );
+  }
+
+  Widget _buildTimelineContent(ThemeData theme, MatrixService matrix, List<LocalIcalEvent> visibleEvents, List<Announcement> visibleAnnouncements) {
+    final conflicts = IcalParserService.detectScheduleConflicts(visibleEvents);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          decoration: BoxDecoration(
+            color: theme.colorScheme.primaryContainer.withValues(alpha: 0.5),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            children: [
+              const Icon(Icons.check_circle_outline, color: Colors.green, size: 20),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  'Local Database Synced Offline',
+                  style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.bold),
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.help_outline, size: 20),
+                onPressed: _showOnboarding,
+                tooltip: 'App Guide',
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            Text(
+              'Upcoming Commutes',
+              style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
+            ),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () => setState(() => _showFilterPane = !_showFilterPane),
+                  icon: Icon(_showFilterPane ? Icons.filter_list_off : Icons.filter_list, size: 18),
+                  label: Text(_hasActiveFilters ? 'Filters •' : 'Filters'),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  onPressed: _handleSendAnnouncementDialog,
+                  icon: const Icon(Icons.campaign, size: 18),
+                  label: const Text('Announce'),
+                ),
+              ],
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+
+        ...visibleAnnouncements.map((ann) {
+          final isUrgent = ann.isUrgent;
+          return Container(
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: isUrgent ? Colors.red.shade100 : Colors.blue.shade100,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: isUrgent ? Colors.red.shade700 : Colors.blue.shade700),
+            ),
+            child: Row(
+              children: [
+                Icon(isUrgent ? Icons.warning_amber : Icons.campaign, color: isUrgent ? Colors.red : Colors.blue),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        ann.title,
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: isUrgent ? Colors.red.shade900 : Colors.blue.shade900,
+                        ),
+                      ),
+                      Text(
+                        ann.message,
+                        style: TextStyle(fontSize: 12, color: isUrgent ? Colors.red.shade900 : Colors.blue.shade900),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          );
+        }),
+
+        if (conflicts.isNotEmpty)
+          Container(
+            margin: const EdgeInsets.only(bottom: 16),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.amber.shade100,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.amber.shade700),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.warning, color: Colors.amber, size: 24),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Schedule Conflict Detected!',
+                        style: TextStyle(fontWeight: FontWeight.bold, color: Colors.black87),
+                      ),
+                      Text(
+                        '${conflicts.length} overlapping commute event(s) found across selected activities.',
+                        style: const TextStyle(fontSize: 12, color: Colors.black87),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+        if (visibleEvents.isEmpty)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Center(
+                child: Column(
+                  children: [
+                    const Text('No events match the selected filters.'),
+                    if (_hasActiveFilters) ...[
+                      const SizedBox(height: 8),
+                      TextButton(
+                        onPressed: _selectAllFilters,
+                        child: const Text('Show All Activities & Participants'),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          )
+        else
+          ...visibleEvents.map((event) => _buildEventCard(theme, matrix, event)),
+      ],
+    );
+  }
+
+  Widget _buildEventCard(ThemeData theme, MatrixService matrix, LocalIcalEvent event) {
+    final startDt = DateTime.fromMillisecondsSinceEpoch(event.startTime);
+    final endDt = DateTime.fromMillisecondsSinceEpoch(event.endTime);
+    final timeStr =
+        '${DateFormat('EEE, MMM d').format(startDt)}, ${DateFormat('jm').format(startDt)} - ${DateFormat('jm').format(endDt)}';
+
+    final schedule = _scheduleById[event.scheduleId];
+    final matchedSignups = _signups
+        .where((s) =>
+            s.scheduleId == event.scheduleId &&
+            s.eventTimestamp == event.startTime &&
+            s.status != 'canceled')
+        .toList();
+
+    final driverSignups = matchedSignups.where((s) => s.role == 'driver').toList();
+    final driverSignup = driverSignups.firstOrNull;
+    final riderSignups = matchedSignups.where((s) => s.role == 'rider').toList();
+
+    final familyChildIds = _childCandidates(matrix).map((m) => m.memberId).toSet();
+    final familyDriverIds = _driverCandidates(matrix).map((m) => m.memberId).toSet();
+
+    final isRiding = riderSignups.any((r) => familyChildIds.contains(r.memberId));
+    final isDriving = driverSignups.any((d) => familyDriverIds.contains(d.memberId));
+
+    final driverName = driverSignup != null
+        ? (_memberById[driverSignup.memberId]?.name ??
+            (familyDriverIds.contains(driverSignup.memberId) ? 'You' : 'Assigned Driver'))
+        : 'No driver assigned yet';
+
+    final riderNames = riderSignups
+        .map((r) => _memberById[r.memberId]?.name ?? r.memberId)
+        .join(', ');
+
+    final claimedCount = riderSignups
+        .where((r) => r.status == 'claimed' || r.claimedByDriverId.isNotEmpty)
+        .length;
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 16),
+      child: Padding(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Text(
+                    event.title,
+                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
+                  ),
+                ),
+                if (schedule != null) ...[
+                  const SizedBox(width: 8),
+                  Chip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text(schedule.title, style: const TextStyle(fontSize: 11)),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              timeStr,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const Divider(height: 24),
+
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.directions_car, size: 18, color: theme.colorScheme.primary),
+                      const SizedBox(width: 8),
+                      const Text('Driver: ', style: TextStyle(fontWeight: FontWeight.bold)),
+                      Expanded(child: Text(driverName)),
+                      if (driverSignup != null)
+                        Chip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text(
+                            '$claimedCount/${driverSignup.seatCapacity} Seats Claimed',
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                          backgroundColor: claimedCount >= driverSignup.seatCapacity
+                              ? Colors.orange.shade100
+                              : Colors.green.shade100,
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Icon(Icons.group, size: 18, color: theme.colorScheme.secondary),
+                      const SizedBox(width: 8),
+                      const Text('Riders: ', style: TextStyle(fontWeight: FontWeight.bold)),
+                      Expanded(child: Text(riderNames.isNotEmpty ? riderNames : 'No riders registered')),
+                    ],
+                  ),
+                  if (driverSignup != null && isDriving)
+                    ...riderSignups
+                        .where((r) => r.status == 'requested' || r.claimedByDriverId.isEmpty)
+                        .map((unclaimedRider) {
+                      final riderLabel = _memberById[unclaimedRider.memberId]?.name ?? unclaimedRider.memberId;
+                      return Container(
+                        margin: const EdgeInsets.only(top: 8),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: Colors.amber.shade50,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.amber.shade300),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.person_add_alt_1, size: 16, color: Colors.amber),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text('Requested Ride ($riderLabel)', style: const TextStyle(fontSize: 12)),
+                            ),
+                            ElevatedButton(
+                              style: ElevatedButton.styleFrom(visualDensity: VisualDensity.compact),
+                              onPressed: () => _claimRideForPassenger(event, unclaimedRider),
+                              child: const Text('Claim Ride', style: TextStyle(fontSize: 11)),
+                            ),
+                          ],
+                        ),
+                      );
+                    }),
+                  if (riderSignups.any((r) => r.equipmentTags.isNotEmpty || r.boosterCount > 0)) ...[
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        const Icon(Icons.work_outline, size: 16, color: Colors.deepOrange),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            riderSignups
+                                .where((r) => r.equipmentTags.isNotEmpty || r.boosterCount > 0)
+                                .map((r) =>
+                                    '${r.equipmentTags.isNotEmpty ? "Gear: ${r.equipmentTags}" : ""}${r.boosterCount > 0 ? " [Booster: ${r.boosterCount}]" : ""}')
+                                .join('; '),
+                            style: const TextStyle(fontSize: 12, color: Colors.deepOrange),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+
+            Row(
+              children: [
+                Expanded(
+                  child: FilterChip(
+                    selected: isRiding,
+                    label: Text(isRiding ? 'Registered Ride' : 'Ride'),
+                    avatar: Icon(isRiding ? Icons.check : Icons.child_care, size: 18),
+                    onSelected: (_) => _toggleRide(event),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: FilterChip(
+                    selected: isDriving,
+                    label: Text(isDriving ? 'Driving Route' : 'Drive'),
+                    avatar: Icon(isDriving ? Icons.check : Icons.time_to_leave, size: 18),
+                    onSelected: (_) => _toggleDrive(event),
+                  ),
+                ),
+              ],
+            ),
+
+            if (isDriving) ...[
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  onPressed: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => ActiveRouteScreen(
+                          scheduleId: event.scheduleId,
+                          eventTimestamp: event.startTime,
+                        ),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.navigation),
+                  label: const Text('Start Driving Route'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.green,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 
   @override
@@ -463,342 +1095,164 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       );
     }
 
-    return Scaffold(
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.primaryContainer.withOpacity(0.5),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Row(
-                children: [
-                  const Icon(
-                    Icons.check_circle_outline,
-                    color: Colors.green,
-                    size: 20,
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      'Local Database Synced Offline',
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.help_outline, size: 20),
-                    onPressed: _showOnboarding,
-                    tooltip: 'App Guide',
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 20),
+    final visibleEvents = _getVisibleEvents();
+    final visibleAnnouncements = _getVisibleAnnouncements();
 
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+    return Scaffold(
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          final isWide = constraints.maxWidth >= 720;
+
+          if (isWide && _showFilterPane) {
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  'Upcoming Commutes',
-                  style: theme.textTheme.titleLarge?.copyWith(
-                    fontWeight: FontWeight.bold,
+                SizedBox(
+                  width: 240,
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 0, 16),
+                    child: _buildFilterPane(theme),
                   ),
                 ),
-                OutlinedButton.icon(
-                  onPressed: _handleSendAnnouncementDialog,
-                  icon: const Icon(Icons.campaign, size: 18),
-                  label: const Text('Announce'),
+                Expanded(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(16.0),
+                    child: _buildTimelineContent(theme, matrix, visibleEvents, visibleAnnouncements),
+                  ),
                 ),
               ],
+            );
+          }
+
+          return SingleChildScrollView(
+            padding: const EdgeInsets.all(16.0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (_showFilterPane) ...[
+                  _buildFilterPane(theme),
+                  const SizedBox(height: 16),
+                ],
+                _buildTimelineContent(theme, matrix, visibleEvents, visibleAnnouncements),
+              ],
             ),
-            const SizedBox(height: 12),
-
-            // US-309 & US-311 Urgent Announcements / Schedule Alerts Banners
-            ..._announcements.map((ann) {
-              final isUrgent = ann.isUrgent;
-              return Container(
-                margin: const EdgeInsets.only(bottom: 12),
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: isUrgent ? Colors.red.shade100 : Colors.blue.shade100,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: isUrgent ? Colors.red.shade700 : Colors.blue.shade700),
-                ),
-                child: Row(
-                  children: [
-                    Icon(isUrgent ? Icons.warning_amber : Icons.campaign, color: isUrgent ? Colors.red : Colors.blue),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            ann.title,
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              color: isUrgent ? Colors.red.shade900 : Colors.blue.shade900,
-                            ),
-                          ),
-                          Text(
-                            ann.message,
-                            style: TextStyle(fontSize: 12, color: isUrgent ? Colors.red.shade900 : Colors.blue.shade900),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            }),
-
-            Builder(
-              builder: (context) {
-                final conflicts = IcalParserService.detectScheduleConflicts(_events);
-                if (conflicts.isEmpty) return const SizedBox.shrink();
-
-                return Container(
-                  margin: const EdgeInsets.only(bottom: 16),
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: Colors.amber.shade100,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: Colors.amber.shade700),
-                  ),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.warning, color: Colors.amber, size: 24),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              'Schedule Conflict Detected!',
-                              style: TextStyle(fontWeight: FontWeight.bold, color: Colors.black87),
-                            ),
-                            Text(
-                              '${conflicts.length} overlapping commute event(s) found. Organize carpooling early to ensure all children get a ride.',
-                              style: const TextStyle(fontSize: 12, color: Colors.black87),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              },
-            ),
-
-            ..._events.map((event) {
-              final startDt = DateTime.fromMillisecondsSinceEpoch(event.startTime);
-              final endDt = DateTime.fromMillisecondsSinceEpoch(event.endTime);
-
-              final timeStr =
-                  '${DateFormat('EEE, MMM d').format(startDt)}, ${DateFormat('jm').format(startDt)} - ${DateFormat('jm').format(endDt)}';
-
-              final matchedSignups = _signups.where((s) => s.eventTimestamp == event.startTime).toList();
-
-              final driverSignup = matchedSignups.where((s) => s.role == 'driver').firstOrNull;
-              final riderSignups = matchedSignups.where((s) => s.role == 'rider').toList();
-
-              final parentMember = _members.firstWhere(
-                (m) => m.role == 'parent',
-                orElse: () => FamilyMember(
-                  memberId: 'parent_${matrix.username}',
-                  matrixId: matrix.username,
-                  name: matrix.username,
-                  role: 'parent',
-                ),
-              );
-
-              final childMember = _members.firstWhere(
-                (m) => m.role == 'child',
-                orElse: () => FamilyMember(
-                  memberId: 'child_${matrix.username}',
-                  matrixId: matrix.username,
-                  name: 'Alex',
-                  role: 'child',
-                ),
-              );
-
-              final isDriving = driverSignup?.memberId == parentMember.memberId;
-              final isRiding = riderSignups.any((r) => r.memberId == childMember.memberId);
-
-              final driverName = driverSignup != null
-                  ? (driverSignup.memberId == parentMember.memberId ? 'You' : 'Assigned Driver')
-                  : 'No driver assigned yet';
-
-              final riderNames = riderSignups.map((r) => r.memberId == childMember.memberId ? 'You' : 'Passenger').join(', ');
-
-              return Card(
-                margin: const EdgeInsets.only(bottom: 16),
-                child: Padding(
-                  padding: const EdgeInsets.all(16.0),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        event.title,
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        timeStr,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                      const Divider(height: 24),
-
-                      Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: theme.colorScheme.surfaceVariant.withOpacity(0.5),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Column(
-                          children: [
-                            Row(
-                              children: [
-                                Icon(Icons.directions_car, size: 18, color: theme.colorScheme.primary),
-                                const SizedBox(width: 8),
-                                const Text('Driver: ', style: TextStyle(fontWeight: FontWeight.bold)),
-                                Expanded(child: Text(driverName)),
-                                if (driverSignup != null) ...[
-                                  Chip(
-                                    visualDensity: VisualDensity.compact,
-                                    label: Text(
-                                      '${riderSignups.where((r) => r.status == 'claimed' || r.claimedByDriverId.isNotEmpty).length}/${driverSignup.seatCapacity} Seats Claimed',
-                                      style: const TextStyle(fontSize: 11),
-                                    ),
-                                    backgroundColor: riderSignups.where((r) => r.status == 'claimed' || r.claimedByDriverId.isNotEmpty).length >= driverSignup.seatCapacity
-                                        ? Colors.orange.shade100
-                                        : Colors.green.shade100,
-                                  ),
-                                ],
-                              ],
-                            ),
-                            const SizedBox(height: 8),
-                            Row(
-                              children: [
-                                Icon(Icons.group, size: 18, color: theme.colorScheme.secondary),
-                                const SizedBox(width: 8),
-                                const Text('Riders: ', style: TextStyle(fontWeight: FontWeight.bold)),
-                                Expanded(child: Text(riderNames.isNotEmpty ? riderNames : 'No riders registered')),
-                              ],
-                            ),
-                            if (driverSignup != null && isDriving) ...[
-                              ...riderSignups.where((r) => r.status == 'requested' || r.claimedByDriverId.isEmpty).map((unclaimedRider) {
-                                return Container(
-                                  margin: const EdgeInsets.only(top: 8),
-                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                  decoration: BoxDecoration(
-                                    color: Colors.amber.shade50,
-                                    borderRadius: BorderRadius.circular(8),
-                                    border: Border.all(color: Colors.amber.shade300),
-                                  ),
-                                  child: Row(
-                                    children: [
-                                      const Icon(Icons.person_add_alt_1, size: 16, color: Colors.amber),
-                                      const SizedBox(width: 8),
-                                      Expanded(child: Text('Requested Ride (${unclaimedRider.memberId})', style: const TextStyle(fontSize: 12))),
-                                      ElevatedButton(
-                                        style: ElevatedButton.styleFrom(visualDensity: VisualDensity.compact),
-                                        onPressed: () => _claimRideForPassenger(event, unclaimedRider),
-                                        child: const Text('Claim Ride', style: TextStyle(fontSize: 11)),
-                                      ),
-                                    ],
-                                  ),
-                                );
-                              }),
-                            ],
-                            if (riderSignups.any((r) => r.equipmentTags.isNotEmpty || r.boosterCount > 0)) ...[
-                              const SizedBox(height: 6),
-                              Row(
-                                children: [
-                                  const Icon(Icons.work_outline, size: 16, color: Colors.deepOrange),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
-                                      riderSignups
-                                          .where((r) => r.equipmentTags.isNotEmpty || r.boosterCount > 0)
-                                          .map((r) => '${r.equipmentTags.isNotEmpty ? "Gear: ${r.equipmentTags}" : ""}${r.boosterCount > 0 ? " [Booster: ${r.boosterCount}]" : ""}')
-                                          .join('; '),
-                                      style: const TextStyle(fontSize: 12, color: Colors.deepOrange),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-
-                      Row(
-                        children: [
-                          Expanded(
-                            child: FilterChip(
-                              selected: isRiding,
-                              label: Text(isRiding ? 'Registered Ride' : 'Ride'),
-                              avatar: Icon(isRiding ? Icons.check : Icons.child_care, size: 18),
-                              onSelected: (_) => _toggleRide(event),
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: FilterChip(
-                              selected: isDriving,
-                              label: Text(isDriving ? 'Driving Route' : 'Drive'),
-                              avatar: Icon(isDriving ? Icons.check : Icons.time_to_leave, size: 18),
-                              onSelected: (_) => _toggleDrive(event),
-                            ),
-                          ),
-                        ],
-                      ),
-
-                      if (isDriving) ...[
-                        const SizedBox(height: 16),
-                        SizedBox(
-                          width: double.infinity,
-                          child: ElevatedButton.icon(
-                            onPressed: () {
-                              Navigator.push(
-                                context,
-                                MaterialPageRoute(
-                                  builder: (_) => ActiveRouteScreen(
-                                    scheduleId: _activeSchedule!.scheduleId,
-                                    eventTimestamp: event.startTime,
-                                  ),
-                                ),
-                              );
-                            },
-                            icon: const Icon(Icons.navigation),
-                            label: const Text('Start Driving Route'),
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: Colors.green,
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(vertical: 12),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              );
-            }),
-          ],
-        ),
+          );
+        },
       ),
+    );
+  }
+}
+
+class _RideDetailsDialog extends StatefulWidget {
+  final int initialBoosterCount;
+
+  const _RideDetailsDialog({required this.initialBoosterCount});
+
+  @override
+  State<_RideDetailsDialog> createState() => _RideDetailsDialogState();
+}
+
+class _RideDetailsDialogState extends State<_RideDetailsDialog> {
+  final _equipController = TextEditingController();
+  final _pinController = TextEditingController();
+  late int _boosterVal;
+  bool _pinReq = false;
+  String? _pinError;
+
+  @override
+  void initState() {
+    super.initState();
+    _boosterVal = widget.initialBoosterCount;
+  }
+
+  @override
+  void dispose() {
+    _equipController.dispose();
+    _pinController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Ride Details & Logistics'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextField(
+            controller: _equipController,
+            decoration: const InputDecoration(
+              labelText: 'Equipment / Cargo Tags (e.g. gear bag, cello)',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              const Text('Booster Seats Required: '),
+              DropdownButton<int>(
+                value: _boosterVal,
+                items: [0, 1, 2, 3]
+                    .map((b) => DropdownMenuItem(value: b, child: Text('$b')))
+                    .toList(),
+                onChanged: (v) {
+                  if (v != null) setState(() => _boosterVal = v);
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Request PIN Verification for Handoff'),
+            subtitle: const Text('Requires driver to verify PIN at pickup/dropoff'),
+            value: _pinReq,
+            onChanged: (v) {
+              if (v != null) {
+                setState(() {
+                  _pinReq = v;
+                  if (!_pinReq) _pinError = null;
+                });
+              }
+            },
+          ),
+          if (_pinReq) ...[
+            const SizedBox(height: 8),
+            TextField(
+              controller: _pinController,
+              keyboardType: TextInputType.number,
+              maxLength: 6,
+              decoration: InputDecoration(
+                labelText: 'Handoff PIN (4–6 digits)',
+                border: const OutlineInputBorder(),
+                errorText: _pinError,
+              ),
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, null),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: () {
+            final enteredPin = _pinController.text.trim();
+            if (_pinReq && (enteredPin.length < 4 || !RegExp(r'^\d+$').hasMatch(enteredPin))) {
+              setState(() => _pinError = 'Enter a 4–6 digit numeric PIN');
+              return;
+            }
+            Navigator.pop(context, {
+              'equipment': _equipController.text.trim(),
+              'booster': _boosterVal,
+              'pin_required': _pinReq,
+              'handoff_pin': _pinReq ? enteredPin : '',
+            });
+          },
+          child: const Text('Confirm Ride Request'),
+        ),
+      ],
     );
   }
 }

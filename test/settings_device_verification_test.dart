@@ -202,5 +202,49 @@ void main() {
       expect(find.text('Fingerprint: Not published'), findsOneWidget);
       expect(find.textContaining('Last seen: 10.0.0.1'), findsOneWidget);
     });
+
+    testWidgets('switching Light/Dark theme persists via MatrixService (US-404)', (tester) async {
+      await tester.pumpWidget(createWidgetUnderTest());
+      await tester.pumpAndSettle();
+
+      expect(matrixService.themeMode, equals('light'));
+      await tester.tap(find.text('Dark'));
+      await tester.pumpAndSettle();
+
+      expect(matrixService.themeMode, equals('dark'));
+      expect(await dbService.getSetting('theme_mode'), equals('dark'));
+
+      await tester.tap(find.text('Light'));
+      await tester.pumpAndSettle();
+
+      expect(matrixService.themeMode, equals('light'));
+      expect(await dbService.getSetting('theme_mode'), equals('light'));
+    });
+
+    testWidgets('Logout confirmation purges local SQLite cache and logs out (US-406)', (tester) async {
+      await dbService.insertFamily(Family(
+        matrixId: '@alice:matrix.org',
+        familyName: 'Alice Family',
+        latitude: 34.0,
+        longitude: -118.0,
+        addressText: '1 Main St',
+        lastUpdated: 0,
+      ));
+
+      await tester.pumpWidget(createWidgetUnderTest());
+      await tester.pumpAndSettle();
+
+      final logoutBtn = find.text('Logout Session');
+      await tester.ensureVisible(logoutBtn);
+      await tester.tap(logoutBtn);
+      await tester.pumpAndSettle();
+
+      expect(find.text('Logout & Clear Local Cache'), findsOneWidget);
+      await tester.tap(find.text('Logout & Clear'));
+      await tester.pumpAndSettle();
+
+      expect(matrixService.isLoggedIn, isFalse);
+      expect(await dbService.getFamily('@alice:matrix.org'), isNull);
+    });
   });
 }

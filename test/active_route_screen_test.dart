@@ -219,7 +219,7 @@ void main() {
       expect(find.textContaining('home address is not set'), findsOneWidget);
     });
 
-    testWidgets('renders waypoints for 1 rider signup (driver_start + pickup + destination)', (tester) async {
+    testWidgets('renders waypoints for 2 rider signups (driver_start + 2 pickups + destination)', (tester) async {
       final db = await _buildDb();
 
       // Add a 2nd rider for a 4-waypoint test

@@ -22,7 +22,7 @@ The application strictly conforms to this technology stack:
 The design is accessible, offline-first, high-contrast, and intuitive for busy parents, drivers, and coordinators.
 
 ### A. Key UI/UX Principles
-1. **Offline First & Seamless Resilience**: Full offline capability for schedules, routes, organization circles, family management, and local chats. Offline status badges/toggles are deliberately omitted from user screens to keep the interface clean; actions queue in local SQLite database tables and sync automatically upon reconnection.
+1. **Offline First & Seamless Resilience**: Full offline capability for schedules, routes, organization circles, family management, and local chats. Actions queue in local SQLite database tables (`cached_pending_events`) and flush automatically upon reconnection. *(Note: `ScheduleScreen` currently shows a small `"Local Database Synced Offline"` banner with an onboarding help button.)*
 2. **Optimistic UI Updates**: Toggling ride signups, volunteering as driver, creating members, or updating routes instantly updates local SQLite state and UI providers before dispatching Matrix events in the background.
 3. **Dual-Role Fluidity**: Seamless tab navigation allowing parents, drivers, and activity coordinators to switch between family administration, event scheduling, active route driving, and group chat.
 
@@ -30,7 +30,7 @@ The design is accessible, offline-first, high-contrast, and intuitive for busy p
 * `lib/main.dart` - Entry point configuring Material Design 3 light/dark themes, Provider initialization, and top-level routing.
 * `lib/models/models.dart` - Structured data models (`Family`, `FamilyMember`, `Organization`, `CarpoolCircle`, `OrganizationParticipant`, `Schedule`, `Signup`, `LocalIcalEvent`, `RouteWaypoint`, `ChatMessage`).
 * `lib/screens/login_screen.dart` - Matrix login interface (Homeserver discovery, Username/Password auth, federated SSO redirect/token login).
-* `lib/screens/main_tab_screen.dart` - Bottom `NavigationBar` root tab container (Schedule, Circles, Active Route, Settings).
+* `lib/screens/main_tab_screen.dart` - Bottom `NavigationBar` root tab container (Schedule, Circles, Settings). `ActiveRouteScreen` is launched from an event card inside `ScheduleScreen`.
 * `lib/screens/schedule_screen.dart` - Interactive timeline listing iCal occurrences, ride/drive signups, seat capacity caps, and active route triggers.
 * `lib/screens/circles_screen.dart` - Organization space and Carpool Circle roster, email/mailto invites, participant assignment, and Matrix group chat.
 * `lib/screens/active_route_screen.dart` - Live TSP route navigation, driver GPS location updates, waypoint check-ins, and delay alerts.
@@ -120,6 +120,9 @@ All implementations feature automated unit and widget tests located in `test/`:
   6. **Attendance Tracking & Commute Headcount Verification (US-312)**: Implement check-in/check-out logs for drivers to confirm participant boarding and drop-off timestamps.
   7. **Leadership Handoff & Delegated Moderation (US-313)**: Update Matrix room power levels (`m.room.power_levels`) to assign co-coordinators or transfer Organization space ownership seamlessly without central servers.
 
+### Phase 7: Native Matrix Rust SDK Integration & Background Streaming
+* **Status**: **Stubbed / Simulated** — `MatrixRustSdkBinding` currently provides a Dart fallback stub (not real Olm/Megolm FFI encryption) and `BackgroundStreamingService` simulates GPS progression. See `docs/ROADMAP.md` for details.
+
 ### Phase 8: Advanced Driver Safety, Liability & Social Dynamics
 * **Goal**: Expand driver capability, social boundary enforcement, liability attestation, and child safety handoffs.
 * **Tasks**:
@@ -129,6 +132,9 @@ All implementations feature automated unit and widget tests located in `test/`:
   4. **Booster Seat & Safety Equipment Verification (US-211)**: Match child safety equipment needs (booster seat/rear-facing) against vehicle equipment capabilities.
   5. **Pickup & Drop-off Handoff Verification (US-212)**: Implement adult check-in / pin-verify handoffs at pickup points and destination delivery confirmations.
   6. **Emergency Route Handoff & Segment Transfer (US-213)**: Build driver-to-driver route segment transfer protocol for emergency situations.
+
+### Phase 9: Matrix Login & Security Key Verification
+* **Status**: **Implemented** — Homeserver discovery, dynamic login flow detection, SSSS (MSC1946/MSC2366) recovery key & PBKDF2 passphrase derivation, Ed25519/Curve25519 device key upload, dual cross-signing signature upload, and Element-style session management UI. See `docs/ROADMAP.md` and `docs/superpowers/specs/2026-11-21-matrix-login-device-verification-design.md`.
 
 
 ---

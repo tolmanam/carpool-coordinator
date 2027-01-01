@@ -18,6 +18,7 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   final _familyNameController = TextEditingController();
+  final _familyAddressController = TextEditingController();
   final Set<String> _userRoles = {'Parent', 'Driver'};
   String _notificationSound = 'Default';
   bool _isLoading = true;
@@ -53,13 +54,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     if (family != null) {
       _familyNameController.text = family.familyName;
+      _familyAddressController.text = family.addressText;
     } else {
       _familyNameController.text = 'The ${matrix.username.replaceAll('@', '').split(':').first} Family';
+      _familyAddressController.text = '';
     }
 
     final sound = await db.getSetting('notification_sound');
     if (sound != null) {
       _notificationSound = sound;
+    } else if (matrix.notificationSound.isNotEmpty) {
+      _notificationSound = matrix.notificationSound;
     }
 
     await _loadFamilyMembers();
@@ -97,6 +102,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final matrix = Provider.of<MatrixService>(context, listen: false);
     final userMatrixId = matrix.username.startsWith('@') ? matrix.username : '@${matrix.username}:matrix.org';
 
+    // Ensure parent family row exists to satisfy foreign key constraint on cached_family_members.
+    var family = await db.getFamily(userMatrixId);
+    family ??= Family(
+      matrixId: userMatrixId,
+      familyName: _familyNameController.text.trim().isNotEmpty
+          ? _familyNameController.text.trim()
+          : 'My Family',
+      latitude: 0.0,
+      longitude: 0.0,
+      addressText: _familyAddressController.text.trim(),
+      lastUpdated: DateTime.now().millisecondsSinceEpoch,
+    );
+
     final member = FamilyMember(
       memberId: 'member_${DateTime.now().millisecondsSinceEpoch}',
       matrixId: userMatrixId,
@@ -115,7 +133,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       supportsBoosterSeats: _memberSupportsBooster,
     );
 
-    await db.insertFamilyMember(member);
+    final existingMembers = await db.getFamilyMembers(userMatrixId);
+    await matrix.saveFamilyProfile(family, [...existingMembers, member]);
 
     _memberNameController.clear();
     _memberEmailController.clear();
@@ -140,16 +159,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final name = _familyNameController.text.trim();
 
     if (name.isNotEmpty) {
-      await db.insertFamily(Family(
+      final existingFamily = await db.getFamily(userMatrixId);
+      final updatedFamily = Family(
         matrixId: userMatrixId,
         familyName: name,
-        latitude: 34.0194,
-        longitude: -118.4912,
-        addressText: '734 Ocean Avenue, Santa Monica, CA',
+        latitude: existingFamily?.latitude ?? 0.0,
+        longitude: existingFamily?.longitude ?? 0.0,
+        addressText: _familyAddressController.text.trim(),
         lastUpdated: DateTime.now().millisecondsSinceEpoch,
-      ));
+      );
+      final members = await db.getFamilyMembers(userMatrixId);
+      await matrix.saveFamilyProfile(updatedFamily, members);
 
-      await db.setSetting('notification_sound', _notificationSound);
+      await matrix.saveUserPreferences(notificationSound: _notificationSound);
       await _loadFamilyMembers();
 
       if (mounted) {
@@ -193,6 +215,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     Text('Current Device ID: ${matrix.deviceId}', style: TextStyle(color: theme.colorScheme.onSurfaceVariant, fontSize: 12)),
                   const Divider(height: 24),
 
+                  Text('Theme', style: theme.textTheme.labelLarge),
+                  const SizedBox(height: 8),
+                  SegmentedButton<String>(
+                    segments: const [
+                      ButtonSegment(value: 'light', label: Text('Light'), icon: Icon(Icons.light_mode, size: 16)),
+                      ButtonSegment(value: 'dark', label: Text('Dark'), icon: Icon(Icons.dark_mode, size: 16)),
+                    ],
+                    selected: {matrix.themeMode == 'dark' ? 'dark' : 'light'},
+                    onSelectionChanged: (val) {
+                      matrix.saveUserPreferences(themeMode: val.first);
+                    },
+                  ),
+                  const SizedBox(height: 16),
+
                   Text('Notification Sound', style: theme.textTheme.labelLarge),
                   const SizedBox(height: 8),
                   SegmentedButton<String>(
@@ -201,10 +237,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ButtonSegment(value: 'Chime', label: Text('Chime')),
                       ButtonSegment(value: 'Mute', label: Text('Mute')),
                     ],
-                    selected: {_notificationSound},
+                    selected: {
+                      const {'Default', 'Chime', 'Mute'}.contains(matrix.notificationSound)
+                          ? matrix.notificationSound
+                          : _notificationSound,
+                    },
                     onSelectionChanged: (val) {
                       setState(() => _notificationSound = val.first);
+                      matrix.saveUserPreferences(notificationSound: val.first);
                     },
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Theme and notification sound sync via Matrix account data (org.carpool.user_settings).',
+                    style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
                   ),
                 ],
               ),
@@ -538,6 +584,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                   const SizedBox(height: 12),
+                  TextField(
+                    controller: _familyAddressController,
+                    decoration: const InputDecoration(
+                      labelText: 'Home Address',
+                      border: OutlineInputBorder(),
+                      prefixIcon: Icon(Icons.location_on),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
                   SizedBox(
                     width: double.infinity,
                     child: OutlinedButton.icon(
@@ -582,7 +637,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             icon: const Icon(Icons.delete, color: Colors.red),
                             onPressed: () async {
                               final db = Provider.of<DatabaseService>(context, listen: false);
+                              final matrix = Provider.of<MatrixService>(context, listen: false);
                               await db.deleteFamilyMember(m.memberId);
+                              final fam = await db.getFamily(m.matrixId);
+                              if (fam != null) {
+                                final remaining = await db.getFamilyMembers(m.matrixId);
+                                await matrix.saveFamilyProfile(fam, remaining);
+                              }
                               await _loadFamilyMembers();
                             },
                           ),
@@ -715,7 +776,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           SizedBox(
             width: double.infinity,
             child: OutlinedButton.icon(
-              onPressed: () => matrix.logout(),
+              onPressed: () => _showLogoutConfirmationDialog(matrix),
               icon: const Icon(Icons.logout),
               label: const Text('Logout Session'),
               style: OutlinedButton.styleFrom(
@@ -851,6 +912,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     );
     controller.dispose();
+  }
+
+  void _showLogoutConfirmationDialog(MatrixService matrix) {
+    final db = Provider.of<DatabaseService>(context, listen: false);
+    showDialog(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('Logout & Clear Local Cache'),
+        content: const Text(
+          'Logging out will wipe all locally cached SQLite data on this device. '
+          'Your theme, notification preferences, family profile, organizations, '
+          'circles, signups, chat, attendance, and announcements restore from Matrix on next login.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.red,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () async {
+              Navigator.of(dialogCtx).pop();
+              await db.purgeAllData();
+              await matrix.logout();
+            },
+            child: const Text('Logout & Clear'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _showDeleteDeviceConfirmationDialog(

@@ -28,7 +28,7 @@ class RouteOptimizerService {
     if (member.custodyScheduleJson.isNotEmpty) {
       try {
         final decoded = jsonDecode(member.custodyScheduleJson) as Map<String, dynamic>;
-        final eventDate = DateTime.fromMillisecondsSinceEpoch(eventTimestamp);
+        final eventDate = DateTime.fromMillisecondsSinceEpoch(eventTimestamp, isUtc: true);
         final dayStr = eventDate.weekday.toString(); // 1 = Monday, 7 = Sunday
         if (decoded.containsKey(dayStr)) {
           final dayData = decoded[dayStr] as Map<String, dynamic>;

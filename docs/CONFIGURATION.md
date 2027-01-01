@@ -32,14 +32,14 @@ System configuration options govern core application behavior and Matrix connect
   - Profile state and family data are immediately re-fetched and restored from Matrix rooms upon login.
 
 ### Notification Sound
-- **Settings Key**: `notification_sound`
-- **Values**: Preset string (e.g., `'default'`, `'chime'`, `'bell'`, `'mute'`) or custom alert file string.
-- **Behavior**: Persisted locally in SQLite `settings` table. Used when triggering local trip alerts and delay notifications.
+- **Settings Key**: `notification_sound` (cached locally in `local_settings`, synced per-user in Matrix account data `org.carpool.user_settings`)
+- **Values**: `'Default'`, `'Chime'`, or `'Mute'`
+- **Behavior**: Persisted in Matrix account data so it follows the user across devices and survives local logout cache purges.
 
-### Dark Mode / Theme Selection
-- **Settings Key**: `theme_mode`
-- **Values**: `'light' | 'dark' | 'system'`
-- **Behavior**: Toggles application appearance settings locally across screens.
+### Theme Mode (Light / Dark)
+- **Settings Key**: `theme_mode` (cached locally in `local_settings`, synced per-user in Matrix account data `org.carpool.user_settings`)
+- **Values**: `'light' | 'dark'`
+- **Behavior**: Switches `MaterialApp.themeMode` reactively via `MatrixService`. Beyond light and dark mode, additional theme options are intentionally out of scope.
 
 ---
 

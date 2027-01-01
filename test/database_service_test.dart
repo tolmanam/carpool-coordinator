@@ -147,5 +147,58 @@ void main() {
       expect(signups.length, equals(1));
       expect(signups.first.role, equals('rider'));
     });
+
+    test('Foreign key cascades delete child records when parent rows are deleted', () async {
+      await dbService.insertFamily(Family(
+        matrixId: '@alice:matrix.org',
+        familyName: 'Alice Family',
+        latitude: 34.0,
+        longitude: -118.0,
+        addressText: '1 Main St',
+        lastUpdated: 0,
+      ));
+      await dbService.insertFamilyMember(FamilyMember(
+        memberId: 'mem_cascade',
+        matrixId: '@alice:matrix.org',
+        name: 'Child A',
+        role: 'child',
+      ));
+      await dbService.insertOrganization(Organization(
+        orgId: 'org_cascade',
+        name: 'Cascade Org',
+        icalFeedUrl: '',
+      ));
+      await dbService.insertCarpoolCircle(CarpoolCircle(
+        circleId: 'circle_cascade',
+        orgId: 'org_cascade',
+        name: 'Cascade Circle',
+      ));
+
+      await dbService.db.delete('cached_families', where: 'matrix_id = ?', whereArgs: ['@alice:matrix.org']);
+      expect(await dbService.getFamilyMembers('@alice:matrix.org'), isEmpty);
+
+      await dbService.deleteOrganization('org_cascade');
+      expect(await dbService.getCarpoolCircles('org_cascade'), isEmpty);
+    });
+
+    test('purgeAllData clears cached domain tables and local settings', () async {
+      await dbService.setSetting('notification_sound', 'Chime');
+      await dbService.insertPendingEvent('evt_1', 'delay_alert', 'sched_1', '{}');
+      await dbService.insertAttendanceRecord(AttendanceRecord(
+        id: 'att_1',
+        scheduleId: 'sched_1',
+        eventTimestamp: 1000,
+        memberId: 'm1',
+        checkInType: 'pickup',
+        timestamp: 1000,
+        driverId: 'drv_1',
+      ));
+
+      await dbService.purgeAllData();
+
+      expect(await dbService.getSetting('notification_sound'), isNull);
+      expect(await dbService.getPendingEvents(), isEmpty);
+      expect(await dbService.getAttendanceRecords('sched_1', 1000), isEmpty);
+    });
   });
 }

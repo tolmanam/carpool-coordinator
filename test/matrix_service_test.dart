@@ -927,5 +927,332 @@ void main() {
       expect(matrixService.isLoggedIn, isTrue);
       expect(matrixService.isCurrentDeviceVerified, isTrue);
     });
+
+    test('saveUserPreferences and fetchUserPreferences sync org.carpool.user_settings via Matrix account data', () async {
+      final putRequests = <http.Request>[];
+      Map<String, dynamic> serverAccountData = {
+        'theme_mode': 'dark',
+        'notification_sound': 'Chime',
+      };
+
+      final service = MatrixService(
+        dbService: dbService,
+        deviceKeyStore: InMemoryDeviceKeyStore(),
+        client: MockClient((request) async {
+          if (request.url.path.endsWith('/login')) {
+            return http.Response('{"access_token":"tok","user_id":"@alice:example.org","device_id":"DEV_PREF"}', 200);
+          }
+          if (request.url.path.endsWith('/sync')) {
+            return http.Response('{"next_batch":"s1","rooms":{"join":{}}}', 200);
+          }
+          if (request.url.path.endsWith('/account_data/org.carpool.user_settings')) {
+            if (request.method == 'GET') {
+              return http.Response(jsonEncode(serverAccountData), 200);
+            }
+            if (request.method == 'PUT') {
+              putRequests.add(request);
+              serverAccountData = jsonDecode(request.body) as Map<String, dynamic>;
+              return http.Response('{}', 200);
+            }
+          }
+          return http.Response('{}', 200);
+        }),
+      );
+
+      await service.login('@alice:example.org', 'pw', homeserverUrl: 'https://example.org');
+
+      // Login automatically fetches preferences from Matrix account data and caches locally.
+      expect(service.themeMode, equals('dark'));
+      expect(service.notificationSound, equals('Chime'));
+      expect(await dbService.getSetting('theme_mode'), equals('dark'));
+      expect(await dbService.getSetting('notification_sound'), equals('Chime'));
+
+      // Updating preferences PUTs to Matrix account data and updates local cache.
+      await service.saveUserPreferences(themeMode: 'light', notificationSound: 'Mute');
+      expect(putRequests.length, equals(1));
+      expect(putRequests.first.method, equals('PUT'));
+      expect(serverAccountData['theme_mode'], equals('light'));
+      expect(serverAccountData['notification_sound'], equals('Mute'));
+      expect(await dbService.getSetting('theme_mode'), equals('light'));
+      expect(await dbService.getSetting('notification_sound'), equals('Mute'));
+
+      // Logout resets in-memory preferences to defaults.
+      await service.logout();
+      expect(service.themeMode, equals('light'));
+      expect(service.notificationSound, equals('Default'));
+    });
+
+    test('syncJoinedRooms restores full Matrix state after purgeAllData without data loss', () async {
+      const eventTs = 1700000000000;
+      int syncCall = 0;
+
+      final fullSyncResponse = {
+        'next_batch': 'batch_full',
+        'rooms': {
+          'join': {
+            // Deliberately list child circle room BEFORE parent org space to verify two-pass FK safety!
+            '!circle_north:example.org': {
+              'state': {
+                'events': [
+                  {'type': 'm.room.name', 'state_key': '', 'content': {'name': 'Northside Carpool'}},
+                  {
+                    'type': 'org.carpool.family.profile',
+                    'state_key': '@bob:example.org',
+                    'content': {
+                      'family_name': 'Bob Family',
+                      'home_location': {'latitude': 34.09, 'longitude': -118.42, 'address_text': '200 Oak St'},
+                      'members': [
+                        {'member_id': 'bob_child', 'name': 'Liam', 'role': 'child', 'is_adult': false},
+                      ],
+                    },
+                  },
+                ],
+              },
+              'timeline': {
+                'events': [
+                  {
+                    'event_id': 'ev_msg_1',
+                    'type': 'm.room.message',
+                    'sender': '@bob:example.org',
+                    'origin_server_ts': 1700000001000,
+                    'content': {'msgtype': 'm.text', 'body': 'On my way!'},
+                  },
+                ],
+              },
+            },
+            '!org_soccer:example.org': {
+              'state': {
+                'events': [
+                  {'type': 'm.room.name', 'state_key': '', 'content': {'name': 'Westside Soccer'}},
+                  {
+                    'type': 'org.carpool.organization',
+                    'state_key': '',
+                    'content': {
+                      'org_id': '!org_soccer:example.org',
+                      'name': 'Westside Soccer',
+                      'ical_feed_url': 'https://club.example/u10.ics',
+                    },
+                  },
+                  {
+                    'type': 'org.carpool.location_policy',
+                    'state_key': '',
+                    'content': {'location_privacy_enforced': true},
+                  },
+                  {
+                    'type': 'm.space.child',
+                    'state_key': '!circle_north:example.org',
+                    'content': {'via': ['example.org'], 'pickup_address': '50 Park Rd'},
+                  },
+                  {
+                    'type': 'org.carpool.schedules',
+                    'state_key': '!org_soccer:example.org',
+                    'content': {
+                      'title': 'U10 Soccer Practice',
+                      'ical_feed_url': 'https://club.example/u10.ics',
+                      'destination': {
+                        'latitude': 34.0415,
+                        'longitude': -118.4520,
+                        'address_text': 'Clover Park Field 2',
+                      },
+                    },
+                  },
+                  {
+                    'type': 'org.carpool.org_participants',
+                    'state_key': '@alice:example.org',
+                    'content': {
+                      'participants': [
+                        {'id': 'op_1', 'org_id': '!org_soccer:example.org', 'member_id': 'alice_child', 'circle_id': '!circle_north:example.org'},
+                      ],
+                    },
+                  },
+                ],
+              },
+              'timeline': {
+                'events': [
+                  {
+                    'event_id': 'ev_signup_1',
+                    'type': 'org.carpool.signup',
+                    'content': {
+                      'member_id': 'alice_child',
+                      'role': 'rider',
+                      'status': 'requested',
+                      'event_timestamp': eventTs,
+                      'equipment_tags': 'cleats',
+                      'booster_count': 1,
+                    },
+                  },
+                  {
+                    'event_id': 'ev_claim_1',
+                    'type': 'org.carpool.claim_ride',
+                    'content': {
+                      'passenger_member_id': 'alice_child',
+                      'driver_member_id': 'driver_1',
+                      'event_timestamp': eventTs,
+                    },
+                  },
+                  {
+                    'event_id': 'ev_transfer_1',
+                    'type': 'org.carpool.transfer_route',
+                    'content': {
+                      'from_driver_id': 'driver_1',
+                      'to_driver_id': 'driver_2',
+                      'event_timestamp': eventTs,
+                      'passenger_ids': ['alice_child'],
+                    },
+                  },
+                  {
+                    'event_id': 'ev_ann_1',
+                    'type': 'org.carpool.schedule_announcement',
+                    'content': {'title': 'Field Move', 'message': 'Moved to Field 3', 'timestamp': 1700000002000},
+                  },
+                  {
+                    'event_id': 'ev_urgent_1',
+                    'type': 'org.carpool.urgent_alert',
+                    'content': {'title': 'Rainout', 'message': 'Cancelled tonight', 'timestamp': 1700000003000},
+                  },
+                  {
+                    'event_id': 'ev_checkin_1',
+                    'type': 'org.carpool.checkin',
+                    'sender': '@bob:example.org',
+                    'content': {
+                      'schedule_id': '!org_soccer:example.org',
+                      'member_id': 'alice_child',
+                      'checkin_type': 'pickup',
+                      'event_timestamp': 1700000004000,
+                      'schedule_event_timestamp': eventTs,
+                      'driver_id': 'driver_2',
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      };
+
+      final incrementalSyncResponse = {
+        'next_batch': 'batch_inc',
+        'rooms': {
+          'join': {
+            '!org_soccer:example.org': {
+              'state': {'events': []},
+              'timeline': {'events': []},
+            },
+          },
+        },
+      };
+
+      final putPaths = <String>[];
+      final service = MatrixService(
+        dbService: dbService,
+        deviceKeyStore: InMemoryDeviceKeyStore(),
+        client: MockClient((request) async {
+          if (request.url.path.endsWith('/login')) {
+            return http.Response('{"access_token":"tok","user_id":"@alice:example.org","device_id":"DEV_SYNC"}', 200);
+          }
+          if (request.url.path.endsWith('/account_data/org.carpool.family.profile')) {
+            if (request.method == 'GET') {
+              return http.Response(
+                jsonEncode({
+                  'family_name': 'Alice Family',
+                  'last_updated': 123,
+                  'home_location': {'latitude': 34.01, 'longitude': -118.49, 'address_text': '100 Main St'},
+                  'members': [
+                    {
+                      'member_id': 'alice_child',
+                      'name': 'Maya',
+                      'role': 'child',
+                      'is_adult': 0,
+                      'requires_booster_seat': 1,
+                      'medical_notes': 'Peanut allergy',
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            if (request.method == 'PUT') {
+              putPaths.add(request.url.path);
+              return http.Response('{}', 200);
+            }
+          }
+          if (request.url.path.contains('/state/org.carpool.org_participants/')) {
+            putPaths.add(request.url.path);
+            return http.Response('{}', 200);
+          }
+          if (request.url.path.endsWith('/sync')) {
+            syncCall++;
+            return http.Response(jsonEncode(syncCall == 1 ? fullSyncResponse : incrementalSyncResponse), 200);
+          }
+          return http.Response('{}', 200);
+        }),
+      );
+
+      // Simulate post-logout empty SQLite cache, then login.
+      await dbService.purgeAllData();
+      await service.login('@alice:example.org', 'pw', homeserverUrl: 'https://example.org');
+
+      // Family profiles & members (both account data and room state)
+      final aliceFam = await dbService.getFamily('@alice:example.org');
+      expect(aliceFam?.familyName, equals('Alice Family'));
+      expect(aliceFam?.addressText, equals('100 Main St'));
+      final aliceMembers = await dbService.getFamilyMembers('@alice:example.org');
+      expect(aliceMembers.single.name, equals('Maya'));
+      expect(aliceMembers.single.requiresBoosterSeat, isTrue);
+      expect(aliceMembers.single.medicalNotes, equals('Peanut allergy'));
+
+      final bobFam = await dbService.getFamily('@bob:example.org');
+      expect(bobFam?.familyName, equals('Bob Family'));
+      expect((await dbService.getFamilyMembers('@bob:example.org')).single.name, equals('Liam'));
+
+      // Organizations, privacy policy, and circles
+      final org = await dbService.getOrganization('!org_soccer:example.org');
+      expect(org?.name, equals('Westside Soccer'));
+      expect(org?.locationPrivacyEnforced, isTrue);
+      final circles = await dbService.getCarpoolCircles('!org_soccer:example.org');
+      expect(circles.single.circleId, equals('!circle_north:example.org'));
+      expect(circles.single.name, equals('Northside Carpool'));
+      expect(circles.single.pickupAddress, equals('50 Park Rd'));
+
+      // Explicit schedule & org participants
+      final sched = (await dbService.getSchedules()).firstWhere((s) => s.scheduleId == '!org_soccer:example.org');
+      expect(sched.title, equals('U10 Soccer Practice'));
+      expect(sched.addressText, equals('Clover Park Field 2'));
+      expect(sched.latitude, equals(34.0415));
+      expect((await dbService.getOrgParticipants('!org_soccer:example.org')).single.memberId, equals('alice_child'));
+
+      // Signup + claim + emergency transfer applied cleanly
+      final signup = (await dbService.getSignupsByEvent('!org_soccer:example.org', eventTs)).single;
+      expect(signup.status, equals('claimed'));
+      expect(signup.claimedByDriverId, equals('driver_2'));
+      expect(signup.transferredFromDriverId, equals('driver_1'));
+      expect(signup.equipmentTags, equals('cleats'));
+      expect(signup.boosterCount, equals(1));
+
+      // Announcements, urgent alerts, attendance check-ins, and chat messages
+      final anns = await dbService.getAnnouncements('!org_soccer:example.org');
+      expect(anns.length, equals(2));
+      expect(anns.any((a) => a.title == 'Field Move' && !a.isUrgent), isTrue);
+      expect(anns.any((a) => a.title == 'Rainout' && a.isUrgent), isTrue);
+
+      final attendance = await dbService.getAttendanceRecords('!org_soccer:example.org', eventTs);
+      expect(attendance.single.checkInType, equals('pickup'));
+      expect(attendance.single.driverId, equals('driver_2'));
+
+      final msgs = await dbService.getChatMessages('!circle_north:example.org');
+      expect(msgs.single.content, equals('On my way!'));
+
+      // Incremental sync with no state events does NOT clobber schedule title or coordinates
+      await service.syncJoinedRooms();
+      final schedAfter = (await dbService.getSchedules()).firstWhere((s) => s.scheduleId == '!org_soccer:example.org');
+      expect(schedAfter.title, equals('U10 Soccer Practice'));
+      expect(schedAfter.latitude, equals(34.0415));
+
+      // Publish helpers PUT to expected Matrix endpoints
+      await service.saveFamilyProfile(aliceFam!, aliceMembers);
+      await service.publishOrgParticipants('!org_soccer:example.org', await dbService.getOrgParticipants('!org_soccer:example.org'));
+      expect(putPaths.any((p) => p.endsWith('/account_data/org.carpool.family.profile')), isTrue);
+      expect(putPaths.any((p) => p.contains('/state/org.carpool.org_participants/')), isTrue);
+    });
   });
 }

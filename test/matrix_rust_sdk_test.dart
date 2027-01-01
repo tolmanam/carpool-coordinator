@@ -21,7 +21,7 @@ void main() {
       expect(binding.sessionKey!.contains('megolm_session_'), true);
     });
 
-    test('Encrypt and decrypt payload roundtrip', () async {
+    test('Fallback stub base64-encodes and decodes payload roundtrip', () async {
       final binding = MatrixRustSdkBinding(
         homeserver: 'https://matrix.org',
         userId: '@user:matrix.org',
@@ -41,7 +41,7 @@ void main() {
       expect(decrypted, plainText);
     });
 
-    test('Generate device keys payload formats correctly', () {
+    test('Generate device keys payload uses valid Olm/Megolm algorithm identifiers', () {
       final binding = MatrixRustSdkBinding(
         homeserver: 'https://matrix.org',
         userId: '@user:matrix.org',
@@ -52,6 +52,7 @@ void main() {
 
       expect(payload['user_id'], '@user:matrix.org');
       expect(payload['device_id'], 'DEVICE_TEST_1');
+      expect(payload['algorithms'], contains('m.olm.v1.curve25519-aes-sha2'));
       expect(payload['algorithms'], contains('m.megolm.v1.aes-sha2'));
       expect(payload['keys'], contains('curve25519:DEVICE_TEST_1'));
       expect(payload['keys'], contains('ed25519:DEVICE_TEST_1'));
