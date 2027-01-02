@@ -247,7 +247,7 @@ class CarpoolMatrixService extends ChangeNotifier {
         latitude: 0.0,
         longitude: 0.0,
         addressText: '',
-        lastUpdated: DateTime.now().millisecondsSinceEpoch,
+        lastUpdated: 0,
       );
       await dbService.insertFamily(family);
     }
@@ -273,9 +273,15 @@ class CarpoolMatrixService extends ChangeNotifier {
       final spaceType = await _getRoomTypeSafe(familySpaceId);
       final roomType = await _getRoomTypeSafe(familyRoomId);
       if (spaceType == carpoolFamilyGrantsSpaceType ||
-          roomType == carpoolFamilyGrantsSpaceType) {
+          roomType == carpoolFamilyGrantsSpaceType ||
+          spaceType == carpoolPiiGrantRoomType ||
+          roomType == carpoolPiiGrantRoomType ||
+          spaceType == carpoolRouteGpsRoomType ||
+          roomType == carpoolRouteGpsRoomType ||
+          (spaceType != null && spaceType != carpoolFamilySpaceType) ||
+          (roomType != null && roomType != carpoolFamilyRoomType)) {
         throw ArgumentError(
-          'Children must never be invited to $carpoolFamilyGrantsSpaceType.',
+          'Children may only be invited to $carpoolFamilySpaceType and $carpoolFamilyRoomType.',
         );
       }
     }
@@ -294,16 +300,10 @@ class CarpoolMatrixService extends ChangeNotifier {
     Family family,
     List<FamilyMember> members,
   ) async {
-    if (!await gateway.isEncryptedRoom(family.familyRoomId)) {
-      throw StateError(
-        'Refusing to send $carpoolFamilyProfileEventType to unencrypted room ${family.familyRoomId}.',
-      );
-    }
-
-    await dbService.insertFamily(family);
-    for (final member in members) {
-      await dbService.insertFamilyMember(member);
-    }
+    await _requireEncryptedFamilyRoom(
+      family.familyRoomId,
+      carpoolFamilyProfileEventType,
+    );
 
     final payload = <String, dynamic>{
       'family_room_id': family.familyRoomId,
@@ -323,6 +323,11 @@ class CarpoolMatrixService extends ChangeNotifier {
       payload,
     );
 
+    await dbService.insertFamily(family);
+    for (final member in members) {
+      await dbService.insertFamilyMember(member);
+    }
+
     if (onFamilyProfileSaved != null) {
       await onFamilyProfileSaved!(family, members);
     }
@@ -336,11 +341,10 @@ class CarpoolMatrixService extends ChangeNotifier {
     double lat,
     double lng,
   ) async {
-    if (!await gateway.isEncryptedRoom(familyRoomId)) {
-      throw StateError(
-        'Refusing to send $carpoolFamilyLocationEventType to unencrypted room $familyRoomId.',
-      );
-    }
+    await _requireEncryptedFamilyRoom(
+      familyRoomId,
+      carpoolFamilyLocationEventType,
+    );
 
     await gateway.sendTimelineEvent(
       familyRoomId,
@@ -353,6 +357,23 @@ class CarpoolMatrixService extends ChangeNotifier {
       },
     );
     _notifyIfAlive();
+  }
+
+  Future<void> _requireEncryptedFamilyRoom(
+    String roomId,
+    String eventType,
+  ) async {
+    final roomType = await _getRoomTypeSafe(roomId);
+    if (roomType != carpoolFamilyRoomType) {
+      throw StateError(
+        'Refusing to send $eventType to non-family room $roomId (type: $roomType).',
+      );
+    }
+    if (!await gateway.isEncryptedRoom(roomId)) {
+      throw StateError(
+        'Refusing to send $eventType to unencrypted room $roomId.',
+      );
+    }
   }
 
   // --- Org Space & Circles ---
@@ -588,10 +609,24 @@ class CarpoolMatrixService extends ChangeNotifier {
     required String scheduleId,
     required String icsContent,
   }) async {
+    final result = await _importIcsContentInternal(
+      orgSpaceId: orgSpaceId,
+      scheduleId: scheduleId,
+      icsContent: icsContent,
+    );
+    return result.count;
+  }
+
+  Future<({int count, bool published})> _importIcsContentInternal({
+    required String orgSpaceId,
+    required String scheduleId,
+    required String icsContent,
+  }) async {
     final events = IcalParserService.parseIcalContent(icsContent, scheduleId);
     final schedule = await _ensureScheduleRow(orgSpaceId, scheduleId);
     await dbService.insertIcalEvents(events);
 
+    var published = false;
     final powerLevel = gateway.userId.isEmpty
         ? 0
         : await gateway.getPowerLevel(orgSpaceId, gateway.userId);
@@ -613,10 +648,11 @@ class CarpoolMatrixService extends ChangeNotifier {
         },
         stateKey: scheduleId,
       );
+      published = true;
     }
 
     _notifyIfAlive();
-    return events.length;
+    return (count: events.length, published: published);
   }
 
   /// Fetches an iCal feed on demand over HTTP. Throws [IcalCorsBlockedException]
@@ -657,13 +693,15 @@ class CarpoolMatrixService extends ChangeNotifier {
       throw IcalCorsBlockedException(feedUrl: trimmedUrl, cause: e);
     }
 
-    final count = await importIcsContent(
+    final result = await _importIcsContentInternal(
       orgSpaceId: orgSpaceId,
       scheduleId: scheduleId,
       icsContent: body,
     );
-    await recordIcalFeedSynced(orgSpaceId, scheduleId);
-    return count;
+    if (result.published && result.count > 0) {
+      await recordIcalFeedSynced(orgSpaceId, scheduleId);
+    }
+    return result.count;
   }
 
   Future<Schedule> _ensureScheduleRow(
@@ -709,10 +747,6 @@ class CarpoolMatrixService extends ChangeNotifier {
         )
         .toList();
 
-    for (final participant in normalized) {
-      await dbService.insertOrgParticipant(participant);
-    }
-
     await gateway.setRoomState(
       circleRoomId,
       carpoolOrgParticipantsEventType,
@@ -723,6 +757,10 @@ class CarpoolMatrixService extends ChangeNotifier {
       },
       stateKey: gateway.userId,
     );
+
+    for (final participant in normalized) {
+      await dbService.insertOrgParticipant(participant);
+    }
     _notifyIfAlive();
   }
 
@@ -777,7 +815,7 @@ class CarpoolMatrixService extends ChangeNotifier {
       handoffPin: handoffPin,
       transferredFromDriverId: transferredFromDriverId,
     );
-    await dbService.insertSignup(signup);
+    await _runSerialized(() => dbService.insertSignup(signup));
     _notifyIfAlive();
     return signup;
   }
@@ -789,14 +827,6 @@ class CarpoolMatrixService extends ChangeNotifier {
     required String passengerMemberId,
     required String driverMemberId,
   }) async {
-    await _applyClaimLocally(
-      circleRoomId: circleRoomId,
-      scheduleId: scheduleId,
-      eventTimestamp: eventTimestamp,
-      passengerMemberId: passengerMemberId,
-      driverMemberId: driverMemberId,
-    );
-
     await gateway.sendTimelineEvent(
       circleRoomId,
       carpoolClaimRideEventType,
@@ -807,6 +837,14 @@ class CarpoolMatrixService extends ChangeNotifier {
         'driver_member_id': driverMemberId,
         'event_timestamp': eventTimestamp,
       },
+    );
+
+    await _applyClaimLocally(
+      circleRoomId: circleRoomId,
+      scheduleId: scheduleId,
+      eventTimestamp: eventTimestamp,
+      passengerMemberId: passengerMemberId,
+      driverMemberId: driverMemberId,
     );
     _notifyIfAlive();
   }
@@ -819,14 +857,15 @@ class CarpoolMatrixService extends ChangeNotifier {
     required String toDriverId,
     List<String>? passengerMemberIds,
   }) async {
-    final affectedIds = await _applyTransferLocally(
-      circleRoomId: circleRoomId,
-      scheduleId: scheduleId,
-      eventTimestamp: eventTimestamp,
-      fromDriverId: fromDriverId,
-      toDriverId: toDriverId,
-      passengerMemberIds: passengerMemberIds,
-    );
+    final targetPassengerIds = passengerMemberIds ??
+        (await _findTransferMatches(
+          circleRoomId: circleRoomId,
+          scheduleId: scheduleId,
+          eventTimestamp: eventTimestamp,
+          fromDriverId: fromDriverId,
+        ))
+            .map((s) => s.memberId)
+            .toList();
 
     await gateway.sendTimelineEvent(
       circleRoomId,
@@ -837,8 +876,17 @@ class CarpoolMatrixService extends ChangeNotifier {
         'from_driver_id': fromDriverId,
         'to_driver_id': toDriverId,
         'event_timestamp': eventTimestamp,
-        'passenger_ids': passengerMemberIds ?? affectedIds,
+        'passenger_ids': targetPassengerIds,
       },
+    );
+
+    await _applyTransferLocally(
+      circleRoomId: circleRoomId,
+      scheduleId: scheduleId,
+      eventTimestamp: eventTimestamp,
+      fromDriverId: fromDriverId,
+      toDriverId: toDriverId,
+      passengerMemberIds: passengerMemberIds,
     );
     _notifyIfAlive();
   }
@@ -1019,6 +1067,26 @@ class CarpoolMatrixService extends ChangeNotifier {
     });
   }
 
+  Future<T> _runSerialized<T>(Future<T> Function() task) {
+    final completer = Completer<T>();
+    _ingestionChain = _ingestionChain.then((_) async {
+      if (_disposed) {
+        if (!completer.isCompleted) {
+          completer.completeError(
+            StateError('CarpoolMatrixService has been disposed.'),
+          );
+        }
+        return;
+      }
+      try {
+        completer.complete(await task());
+      } catch (e, st) {
+        if (!completer.isCompleted) completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
   Future<String?> _getRoomTypeSafe(String roomId) async {
     final cached = _knownRoomTypes[roomId];
     if (cached != null) return cached;
@@ -1031,6 +1099,37 @@ class CarpoolMatrixService extends ChangeNotifier {
     } on StateError {
       return null;
     }
+  }
+
+  Future<bool> _isSpaceRoom(String roomId) async {
+    if (_knownSpaceIds.contains(roomId)) return true;
+    final rooms = await gateway.listRooms(memberships: const ['join', 'invite']);
+    for (final room in rooms) {
+      if (room.roomId == roomId) {
+        if (room.isSpace) _knownSpaceIds.add(roomId);
+        if (room.roomType != null && room.roomType!.isNotEmpty) {
+          _knownRoomTypes[roomId] = room.roomType!;
+        }
+        return room.isSpace;
+      }
+    }
+    return false;
+  }
+
+  Future<bool> _isEncryptedRoomSafe(String roomId) async {
+    try {
+      return await gateway.isEncryptedRoom(roomId);
+    } on StateError {
+      return false;
+    }
+  }
+
+  bool _matchesRoomId(Map<String, dynamic> content, String roomId) {
+    final claimed = content['circle_room_id'];
+    if (claimed == null) return true;
+    if (claimed is! String) return false;
+    final trimmed = claimed.trim();
+    return trimmed.isEmpty || trimmed == roomId;
   }
 
   Future<bool> _isSensitiveHiddenRoom(String roomId) async {
@@ -1059,12 +1158,27 @@ class CarpoolMatrixService extends ChangeNotifier {
 
     switch (event.type) {
       case carpoolFamilyProfileEventType:
-        // Never ingest unencrypted state events as family profiles.
+        // Never ingest unencrypted state events or events outside an encrypted Family Room.
         if (event.stateKey != null) return;
-        await _ingestFamilyProfile(event.roomId, content, event.timestampMs);
-        _notifyIfAlive();
+        if (await _getRoomTypeSafe(event.roomId) != carpoolFamilyRoomType) {
+          return;
+        }
+        if (!await _isEncryptedRoomSafe(event.roomId)) return;
+        if (await _ingestFamilyProfile(
+          event.roomId,
+          content,
+          event.timestampMs,
+        )) {
+          _notifyIfAlive();
+        }
 
       case carpoolOrganizationType:
+        // Only accept empty-stateKey org metadata on an actual Organization Space.
+        if (event.stateKey != '') return;
+        final roomType = await _getRoomTypeSafe(event.roomId);
+        final isOrgSpace = roomType == carpoolOrganizationType ||
+            (roomType == 'm.space' && await _isSpaceRoom(event.roomId));
+        if (!isOrgSpace) return;
         final orgId = event.roomId;
         final name = content['name'] as String? ?? 'Organization ($orgId)';
         final icalFeedUrl = content['ical_feed_url'] as String? ?? '';
@@ -1085,10 +1199,14 @@ class CarpoolMatrixService extends ChangeNotifier {
         _notifyIfAlive();
 
       case carpoolSchedulesEventType:
-        final scheduleId =
-            (event.stateKey != null && event.stateKey!.isNotEmpty)
-                ? event.stateKey!
-                : (content['schedule_id'] as String? ?? event.roomId);
+        // Only accept state events coming from an Organization Space.
+        if (event.stateKey == null) return;
+        if (await _getRoomTypeSafe(event.roomId) != carpoolOrganizationType) {
+          return;
+        }
+        final scheduleId = event.stateKey!.isNotEmpty
+            ? event.stateKey!
+            : (content['schedule_id'] as String? ?? event.roomId);
         final dest = content['destination'] as Map<String, dynamic>? ?? const {};
         await dbService.insertSchedule(
           Schedule(
@@ -1123,6 +1241,7 @@ class CarpoolMatrixService extends ChangeNotifier {
         _notifyIfAlive();
 
       case carpoolCircleDriversEventType:
+        if (event.stateKey == null) return;
         final updated = _circleDriversCache.putIfAbsent(
           event.roomId,
           () => <String>{},
@@ -1134,45 +1253,59 @@ class CarpoolMatrixService extends ChangeNotifier {
             ..addAll(
               rawDrivers.whereType<String>().where((id) => id.trim().isNotEmpty),
             );
-        } else if (event.stateKey != null &&
-            event.stateKey!.isNotEmpty &&
-            content['user_id'] is String) {
+        } else if (event.stateKey!.isNotEmpty && content['user_id'] is String) {
           final driverId = (content['user_id'] as String).trim();
           if (driverId.isNotEmpty) updated.add(driverId);
         }
         _notifyIfAlive();
 
       case carpoolOrgParticipantsEventType:
-        final circleRoomId =
-            content['circle_room_id'] as String? ?? event.roomId;
+        if (event.stateKey == null) return;
+        if (!_matchesRoomId(content, event.roomId)) return;
         final rawParticipants = content['participants'];
         if (rawParticipants is List) {
+          final knownCircles = await dbService.getAllCarpoolCircles();
+          final matchedCircle = knownCircles
+              .where(
+                (c) =>
+                    c.matrixRoomId == event.roomId ||
+                    c.circleId == event.roomId,
+              )
+              .firstOrNull;
+          final anchoredOrgId = matchedCircle?.orgId;
+          var inserted = false;
           for (final item in rawParticipants) {
             if (item is! Map) continue;
             final map = Map<String, dynamic>.from(item);
             final memberId = map['member_id'] as String?;
             if (memberId == null || memberId.isEmpty) continue;
+            if (!_matchesRoomId(map, event.roomId)) continue;
+            final claimedOrgId = map['org_id'] as String?;
+            if (anchoredOrgId != null &&
+                claimedOrgId != null &&
+                claimedOrgId.isNotEmpty &&
+                claimedOrgId != anchoredOrgId) {
+              continue;
+            }
             await dbService.insertOrgParticipant(
               OrganizationParticipant(
                 id: map['id'] as String? ?? '${event.roomId}_$memberId',
-                orgId: map['org_id'] as String? ?? event.roomId,
+                orgId: anchoredOrgId ?? event.roomId,
                 memberId: memberId,
                 circleId: map['circle_id'] as String? ?? '',
-                circleRoomId:
-                    (map['circle_room_id'] as String?)?.isNotEmpty == true
-                        ? map['circle_room_id'] as String
-                        : circleRoomId,
+                circleRoomId: event.roomId,
               ),
             );
+            inserted = true;
           }
-          _notifyIfAlive();
+          if (inserted) _notifyIfAlive();
         }
 
       case carpoolSignupEventType:
+        if (!_matchesRoomId(content, event.roomId)) return;
         final memberId = content['member_id'] as String?;
         if (memberId == null || memberId.isEmpty) return;
-        final circleRoomId =
-            content['circle_room_id'] as String? ?? event.roomId;
+        final circleRoomId = event.roomId;
         final scheduleId = content['schedule_id'] as String? ?? circleRoomId;
         final eventTimestamp =
             (content['event_timestamp'] as num?)?.toInt() ?? event.timestampMs;
@@ -1209,12 +1342,12 @@ class CarpoolMatrixService extends ChangeNotifier {
         _notifyIfAlive();
 
       case carpoolClaimRideEventType:
+        if (!_matchesRoomId(content, event.roomId)) return;
         final passengerId = content['passenger_member_id'] as String?;
         final driverId = content['driver_member_id'] as String?;
         final eventTs = (content['event_timestamp'] as num?)?.toInt();
         if (passengerId == null || driverId == null || eventTs == null) return;
-        final circleRoomId =
-            content['circle_room_id'] as String? ?? event.roomId;
+        final circleRoomId = event.roomId;
         final scheduleId = content['schedule_id'] as String? ?? circleRoomId;
         await _applyClaimLocally(
           circleRoomId: circleRoomId,
@@ -1226,14 +1359,14 @@ class CarpoolMatrixService extends ChangeNotifier {
         _notifyIfAlive();
 
       case carpoolTransferRouteEventType:
+        if (!_matchesRoomId(content, event.roomId)) return;
         final fromDriverId = content['from_driver_id'] as String?;
         final toDriverId = content['to_driver_id'] as String?;
         final eventTs = (content['event_timestamp'] as num?)?.toInt();
         if (fromDriverId == null || toDriverId == null || eventTs == null) {
           return;
         }
-        final circleRoomId =
-            content['circle_room_id'] as String? ?? event.roomId;
+        final circleRoomId = event.roomId;
         final scheduleId = content['schedule_id'] as String? ?? circleRoomId;
         final rawPassengers = content['passenger_ids'];
         final passengerIds = rawPassengers is List
@@ -1252,11 +1385,11 @@ class CarpoolMatrixService extends ChangeNotifier {
       case carpoolScheduleAnnouncementEventType:
       case carpoolAnnouncementEventTypeAlias:
       case carpoolUrgentAlertEventType:
+        if (!_matchesRoomId(content, event.roomId)) return;
         final title = content['title'] as String? ?? '';
         final message = content['message'] as String? ?? '';
         if (title.isEmpty && message.isEmpty) return;
-        final circleRoomId =
-            content['circle_room_id'] as String? ?? event.roomId;
+        final circleRoomId = event.roomId;
         final scheduleId = content['schedule_id'] as String? ?? circleRoomId;
         await dbService.insertAnnouncement(
           Announcement(
@@ -1276,11 +1409,11 @@ class CarpoolMatrixService extends ChangeNotifier {
         _notifyIfAlive();
 
       case carpoolCheckinEventType:
+        if (!_matchesRoomId(content, event.roomId)) return;
         final memberId = content['member_id'] as String?;
         final checkInType = content['checkin_type'] as String?;
         if (memberId == null || checkInType == null) return;
-        final circleRoomId =
-            content['circle_room_id'] as String? ?? event.roomId;
+        final circleRoomId = event.roomId;
         final scheduleId = content['schedule_id'] as String? ?? circleRoomId;
         final scheduleEventTs =
             (content['schedule_event_timestamp'] as num?)?.toInt() ??
@@ -1304,6 +1437,11 @@ class CarpoolMatrixService extends ChangeNotifier {
         _notifyIfAlive();
 
       case 'm.room.message':
+        // Fail closed when room type is unknown or belongs to a hidden sensitive room.
+        final roomType = await _getRoomTypeSafe(event.roomId);
+        if (roomType == null || _hiddenSensitiveRoomTypes.contains(roomType)) {
+          return;
+        }
         if (content['msgtype'] != 'm.text') return;
         final body = content['body'] as String? ?? '';
         if (body.isEmpty) return;
@@ -1334,11 +1472,18 @@ class CarpoolMatrixService extends ChangeNotifier {
     await onMemberLeftCircle?.call(event.roomId, event.userId);
   }
 
-  Future<void> _ingestFamilyProfile(
+  Future<bool> _ingestFamilyProfile(
     String familyRoomId,
     Map<String, dynamic> content,
     int fallbackTimestampMs,
   ) async {
+    final lastUpdated =
+        (content['last_updated'] as num?)?.toInt() ?? fallbackTimestampMs;
+    final existing = await dbService.getFamily(familyRoomId);
+    if (existing != null && lastUpdated < existing.lastUpdated) {
+      return false;
+    }
+
     final homeLocation =
         content['home_location'] as Map<String, dynamic>? ?? const {};
     final lat = (homeLocation['latitude'] as num?)?.toDouble() ??
@@ -1351,8 +1496,6 @@ class CarpoolMatrixService extends ChangeNotifier {
         content['address_text'] as String? ??
         '';
     final familyName = content['family_name'] as String? ?? 'My Family';
-    final lastUpdated =
-        (content['last_updated'] as num?)?.toInt() ?? fallbackTimestampMs;
 
     await dbService.insertFamily(
       Family(
@@ -1379,6 +1522,28 @@ class CarpoolMatrixService extends ChangeNotifier {
         await dbService.insertFamilyMember(FamilyMember.fromMap(map));
       }
     }
+    return true;
+  }
+
+  Future<List<Signup>> _findTransferMatches({
+    required String circleRoomId,
+    required String scheduleId,
+    required int eventTimestamp,
+    required String fromDriverId,
+    List<String>? passengerMemberIds,
+  }) async {
+    return (await dbService.getSignupsByEvent(
+      scheduleId,
+      eventTimestamp,
+    ))
+        .where(
+          (s) =>
+              (s.circleRoomId.isEmpty || s.circleRoomId == circleRoomId) &&
+              (passengerMemberIds != null
+                  ? passengerMemberIds.contains(s.memberId)
+                  : s.claimedByDriverId == fromDriverId),
+        )
+        .toList();
   }
 
   Future<void> _applyClaimLocally({
@@ -1427,18 +1592,13 @@ class CarpoolMatrixService extends ChangeNotifier {
     required String toDriverId,
     List<String>? passengerMemberIds,
   }) async {
-    final matches = (await dbService.getSignupsByEvent(
-      scheduleId,
-      eventTimestamp,
-    ))
-        .where(
-          (s) =>
-              (s.circleRoomId.isEmpty || s.circleRoomId == circleRoomId) &&
-              (passengerMemberIds != null
-                  ? passengerMemberIds.contains(s.memberId)
-                  : s.claimedByDriverId == fromDriverId),
-        )
-        .toList();
+    final matches = await _findTransferMatches(
+      circleRoomId: circleRoomId,
+      scheduleId: scheduleId,
+      eventTimestamp: eventTimestamp,
+      fromDriverId: fromDriverId,
+      passengerMemberIds: passengerMemberIds,
+    );
 
     for (final s in matches) {
       await dbService.insertSignup(

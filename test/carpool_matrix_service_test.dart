@@ -1051,5 +1051,450 @@ void main() {
         expect(leftEvents, [(circle.matrixRoomId, '@driver:matrix.example.org')]);
       },
     );
+
+    test(
+      'ignores spoofed org.carpool.organization and org.carpool.schedules so onMemberLeftCircle stays active',
+      () async {
+        final leftEvents = <(String, String)>[];
+        service.onMemberLeftCircle = (circleRoomId, userId) async {
+          leftEvents.add((circleRoomId, userId));
+        };
+        service.startSyncIngestion();
+
+        final org = await service.createOrganization('Westside AYSO', '');
+        final circle = await service.createCircleForOrg(org.orgId, 'U12', '');
+
+        // Spoofed org metadata (both timeline and state) inside a Circle room.
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$spoof_org_tl',
+          roomId: circle.matrixRoomId,
+          senderId: '@attacker:matrix.example.org',
+          type: carpoolOrganizationType,
+          stateKey: null,
+          content: const {'name': 'Fake Org Timeline'},
+          timestampMs: 1000,
+        ));
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$spoof_org_state',
+          roomId: circle.matrixRoomId,
+          senderId: '@attacker:matrix.example.org',
+          type: carpoolOrganizationType,
+          stateKey: '',
+          content: const {'name': 'Fake Org State'},
+          timestampMs: 1100,
+        ));
+
+        // Spoofed schedules (non-state timeline on Org Space, and state on Circle room).
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$spoof_sched_tl',
+          roomId: org.orgId,
+          senderId: '@attacker:matrix.example.org',
+          type: carpoolSchedulesEventType,
+          stateKey: null,
+          content: {
+            'schedule_id': 'spoof_tl',
+            'title': 'Spoofed Timeline',
+            'events': [
+              {
+                'id': 'sp1',
+                'schedule_id': 'spoof_tl',
+                'title': 'Bad Event',
+                'start_time': 1000,
+                'end_time': 2000,
+              },
+            ],
+          },
+          timestampMs: 1200,
+        ));
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$spoof_sched_circle',
+          roomId: circle.matrixRoomId,
+          senderId: '@attacker:matrix.example.org',
+          type: carpoolSchedulesEventType,
+          stateKey: 'spoof_circle',
+          content: {
+            'schedule_id': 'spoof_circle',
+            'title': 'Spoofed Circle',
+            'events': [
+              {
+                'id': 'sp2',
+                'schedule_id': 'spoof_circle',
+                'title': 'Bad Event 2',
+                'start_time': 1000,
+                'end_time': 2000,
+              },
+            ],
+          },
+          timestampMs: 1300,
+        ));
+
+        await gateway.joinRoomAs('@driver:matrix.example.org', circle.matrixRoomId);
+        await gateway.kick(circle.matrixRoomId, '@driver:matrix.example.org');
+        await _pumpEventLoop();
+
+        expect(await dbService.getOrganization(circle.matrixRoomId), isNull);
+        expect(await dbService.getIcalEvents('spoof_tl'), isEmpty);
+        expect(await dbService.getIcalEvents('spoof_circle'), isEmpty);
+        expect(leftEvents, [(circle.matrixRoomId, '@driver:matrix.example.org')]);
+      },
+    );
+
+    test(
+      'enforces room types for child invites, family profile/location writes & ingestion, and stale profile regression guard',
+      () async {
+        service.startSyncIngestion();
+        final family = await service.createOrGetFamilySpace('Lee Family');
+        final org = await service.createOrganization('Westside AYSO', '');
+        final circle = await service.createCircleForOrg(org.orgId, 'U12', '');
+        final grantRoomId = await gateway.createRoom(
+          name: 'Grant',
+          roomType: carpoolPiiGrantRoomType,
+          enableEncryption: true,
+        );
+
+        // Child invite must reject pii_grant rooms as well as Circle rooms.
+        await expectLater(
+          service.inviteFamilyMember(
+            familySpaceId: service.activeFamilySpaceId!,
+            familyRoomId: grantRoomId,
+            userId: '@kid:matrix.example.org',
+            isParent: false,
+          ),
+          throwsA(isA<ArgumentError>()),
+        );
+        await expectLater(
+          service.inviteFamilyMember(
+            familySpaceId: service.activeFamilySpaceId!,
+            familyRoomId: circle.matrixRoomId,
+            userId: '@kid:matrix.example.org',
+            isParent: false,
+          ),
+          throwsA(isA<ArgumentError>()),
+        );
+
+        // saveFamilyProfile and sendFamilyLocation must reject an encrypted Circle room.
+        final fakeCircleFamily = Family(
+          familyRoomId: circle.matrixRoomId,
+          familyName: 'Leaked',
+          latitude: 1.0,
+          longitude: 2.0,
+          addressText: 'Secret Rd',
+          lastUpdated: 3000,
+        );
+        await expectLater(
+          service.saveFamilyProfile(fakeCircleFamily, const []),
+          throwsA(isA<StateError>()),
+        );
+        await expectLater(
+          service.sendFamilyLocation(circle.matrixRoomId, 1.0, 2.0),
+          throwsA(isA<StateError>()),
+        );
+
+        // Ingesting org.carpool.family.profile from an encrypted Circle room is ignored.
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$fam_circle',
+          roomId: circle.matrixRoomId,
+          senderId: '@attacker:matrix.example.org',
+          type: carpoolFamilyProfileEventType,
+          stateKey: null,
+          content: const {
+            'family_name': 'Spoofed Circle Family',
+            'last_updated': 5000,
+            'home_location': {'latitude': 0.0, 'longitude': 0.0, 'address_text': 'X'},
+          },
+          timestampMs: 5000,
+        ));
+
+        // Newer profile followed by stale older event must NOT regress cached Family.
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$fam_new',
+          roomId: family.familyRoomId,
+          senderId: gateway.userId,
+          type: carpoolFamilyProfileEventType,
+          stateKey: null,
+          content: const {
+            'family_name': 'Lee Current',
+            'last_updated': 4000,
+            'home_location': {
+              'latitude': 34.2,
+              'longitude': -118.5,
+              'address_text': '789 Pine St',
+            },
+            'members': [
+              {'member_id': 'c1', 'name': 'Current Kid', 'role': 'child'},
+            ],
+          },
+          timestampMs: 4000,
+        ));
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$fam_stale',
+          roomId: family.familyRoomId,
+          senderId: gateway.userId,
+          type: carpoolFamilyProfileEventType,
+          stateKey: null,
+          content: const {
+            'family_name': 'Lee Stale',
+            'last_updated': 2000,
+            'home_location': {
+              'latitude': 0.0,
+              'longitude': 0.0,
+              'address_text': 'Old St',
+            },
+            'members': [
+              {'member_id': 'c1', 'name': 'Stale Kid', 'role': 'child'},
+            ],
+          },
+          timestampMs: 2000,
+        ));
+        await _pumpEventLoop();
+
+        expect(await dbService.getFamily(circle.matrixRoomId), isNull);
+        final cached = await dbService.getFamily(family.familyRoomId);
+        expect(cached?.familyName, 'Lee Current');
+        expect(cached?.addressText, '789 Pine St');
+        expect(
+          (await dbService.getFamilyMembers(family.familyRoomId)).single.name,
+          'Current Kid',
+        );
+      },
+    );
+
+    test(
+      'syncIcalUrlOnDemand skips recordIcalFeedSynced when PL < 50 or count == 0',
+      () async {
+        final org = await service.createOrganization('Lincoln Soccer', '');
+
+        // PL < 50 must NOT record shared org.carpool.ical_lock.
+        await gateway.setPowerLevel(org.orgId, gateway.userId, 0);
+        final countLowPl = await service.syncIcalUrlOnDemand(
+          orgSpaceId: org.orgId,
+          scheduleId: 'sched-low',
+          feedUrl: 'https://calendar.example.org/team.ics',
+        );
+        expect(countLowPl, 2);
+        expect(
+          await gateway.getRoomState(
+            org.orgId,
+            carpoolIcalLockEventType,
+            stateKey: 'sched-low',
+          ),
+          isNull,
+        );
+
+        // PL >= 50 with empty calendar (count == 0) must NOT record lock.
+        await gateway.setPowerLevel(org.orgId, gateway.userId, 50);
+        final emptyService = CarpoolMatrixService(
+          gateway: gateway,
+          dbService: dbService,
+          httpClient: MockClient(
+            (_) async => http.Response('BEGIN:VCALENDAR\nEND:VCALENDAR', 200),
+          ),
+        );
+        addTearDown(emptyService.dispose);
+        final countEmpty = await emptyService.syncIcalUrlOnDemand(
+          orgSpaceId: org.orgId,
+          scheduleId: 'sched-empty',
+          feedUrl: 'https://calendar.example.org/empty.ics',
+        );
+        expect(countEmpty, 0);
+        expect(
+          await gateway.getRoomState(
+            org.orgId,
+            carpoolIcalLockEventType,
+            stateKey: 'sched-empty',
+          ),
+          isNull,
+        );
+      },
+    );
+
+    test(
+      'ignores mismatched circle_room_id, non-state drivers/participants, spoofed org_id, and fails closed on unknown room types for chat',
+      () async {
+        service.startSyncIngestion();
+        final org = await service.createOrganization('Westside AYSO', '');
+        final circle = await service.createCircleForOrg(org.orgId, 'U12', '');
+
+        // Non-state org.carpool.circle.drivers and org_participants must be ignored.
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$drv_tl',
+          roomId: circle.matrixRoomId,
+          senderId: '@attacker:matrix.example.org',
+          type: carpoolCircleDriversEventType,
+          stateKey: null,
+          content: const {'drivers': ['@attacker:matrix.example.org']},
+          timestampMs: 1000,
+        ));
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$part_tl',
+          roomId: circle.matrixRoomId,
+          senderId: '@attacker:matrix.example.org',
+          type: carpoolOrgParticipantsEventType,
+          stateKey: null,
+          content: {
+            'circle_room_id': circle.matrixRoomId,
+            'participants': [
+              {'id': 'bad_p', 'org_id': org.orgId, 'member_id': 'bad'},
+            ],
+          },
+          timestampMs: 1050,
+        ));
+        // Spoofed org_id inside state org_participants must be ignored.
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$part_spoof_org',
+          roomId: circle.matrixRoomId,
+          senderId: '@attacker:matrix.example.org',
+          type: carpoolOrgParticipantsEventType,
+          stateKey: '@attacker:matrix.example.org',
+          content: {
+            'circle_room_id': circle.matrixRoomId,
+            'participants': [
+              {'id': 'spoof_p', 'org_id': '!other_org:matrix.example.org', 'member_id': 'x'},
+            ],
+          },
+          timestampMs: 1075,
+        ));
+
+        // Mismatched circle_room_id on Circle timeline events must be ignored.
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$su_mismatch',
+          roomId: circle.matrixRoomId,
+          senderId: '@attacker:matrix.example.org',
+          type: carpoolSignupEventType,
+          content: const {
+            'circle_room_id': '!other_circle:matrix.example.org',
+            'schedule_id': 'sched_mismatch',
+            'event_timestamp': 9000,
+            'member_id': 'm_bad',
+            'role': 'rider',
+            'status': 'scheduled',
+          },
+          timestampMs: 1100,
+        ));
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$ann_mismatch',
+          roomId: circle.matrixRoomId,
+          senderId: '@attacker:matrix.example.org',
+          type: carpoolScheduleAnnouncementEventType,
+          content: const {
+            'circle_room_id': '!other_circle:matrix.example.org',
+            'schedule_id': 'sched_mismatch',
+            'title': 'Bad Ann',
+            'message': 'Spoofed',
+          },
+          timestampMs: 1150,
+        ));
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$chk_mismatch',
+          roomId: circle.matrixRoomId,
+          senderId: '@attacker:matrix.example.org',
+          type: carpoolCheckinEventType,
+          content: const {
+            'circle_room_id': '!other_circle:matrix.example.org',
+            'schedule_id': 'sched_mismatch',
+            'schedule_event_timestamp': 9000,
+            'member_id': 'm_bad',
+            'checkin_type': 'pickup',
+          },
+          timestampMs: 1200,
+        ));
+
+        // Unknown / unregistered room type must fail closed for m.room.message.
+        final untypedRoomId = await gateway.createRoom(
+          name: 'Untyped',
+          enableEncryption: true,
+        );
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$msg_untyped',
+          roomId: untypedRoomId,
+          senderId: '@bob:matrix.example.org',
+          type: 'm.room.message',
+          content: const {'msgtype': 'm.text', 'body': 'Should be dropped'},
+          timestampMs: 1300,
+        ));
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$msg_unknown',
+          roomId: '!unregistered:matrix.example.org',
+          senderId: '@bob:matrix.example.org',
+          type: 'm.room.message',
+          content: const {'msgtype': 'm.text', 'body': 'Also dropped'},
+          timestampMs: 1350,
+        ));
+        await _pumpEventLoop();
+
+        expect(service.potentialDriversForCircle(circle.matrixRoomId), isEmpty);
+        expect(await dbService.getOrgParticipants(org.orgId), isEmpty);
+        expect(await dbService.getSignupsByEvent('sched_mismatch', 9000), isEmpty);
+        expect(await dbService.getAnnouncements('sched_mismatch'), isEmpty);
+        expect(await dbService.getAttendanceRecords('sched_mismatch', 9000), isEmpty);
+        expect(await dbService.getChatMessages(untypedRoomId), isEmpty);
+        expect(
+          await dbService.getChatMessages('!unregistered:matrix.example.org'),
+          isEmpty,
+        );
+      },
+    );
+
+    test(
+      'does not write local SQLite when remote send fails in saveFamilyProfile, claimPassengerRide, or transferRouteSegment',
+      () async {
+        final family = await service.createOrGetFamilySpace('Lee Family');
+        final org = await service.createOrganization('Westside AYSO', '');
+        final circle = await service.createCircleForOrg(org.orgId, 'U12', '');
+
+        await service.sendSignup(
+          circleRoomId: circle.matrixRoomId,
+          scheduleId: org.orgId,
+          memberId: 'child_1',
+          role: 'rider',
+          status: 'scheduled',
+          eventTimestamp: 7000,
+        );
+
+        gateway.failSendsOffline = true;
+        await expectLater(
+          service.saveFamilyProfile(
+            Family(
+              familyRoomId: family.familyRoomId,
+              familyName: 'Should Not Save',
+              latitude: 9.0,
+              longitude: 9.0,
+              addressText: 'Ghost St',
+              lastUpdated: 9999,
+            ),
+            const [],
+          ),
+          throwsA(isA<Exception>()),
+        );
+        await expectLater(
+          service.claimPassengerRide(
+            circleRoomId: circle.matrixRoomId,
+            scheduleId: org.orgId,
+            eventTimestamp: 7000,
+            passengerMemberId: 'child_1',
+            driverMemberId: 'drv_a',
+          ),
+          throwsA(isA<Exception>()),
+        );
+        await expectLater(
+          service.transferRouteSegment(
+            circleRoomId: circle.matrixRoomId,
+            scheduleId: org.orgId,
+            eventTimestamp: 7000,
+            fromDriverId: 'drv_a',
+            toDriverId: 'drv_b',
+            passengerMemberIds: ['child_1'],
+          ),
+          throwsA(isA<Exception>()),
+        );
+        gateway.failSendsOffline = false;
+
+        expect((await dbService.getFamily(family.familyRoomId))?.familyName, 'Lee Family');
+        final signup = (await dbService.getSignupsByEvent(org.orgId, 7000)).single;
+        expect(signup.status, 'scheduled');
+        expect(signup.claimedByDriverId, isEmpty);
+        expect(signup.transferredFromDriverId, isEmpty);
+      },
+    );
   });
 }
