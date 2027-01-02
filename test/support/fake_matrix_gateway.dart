@@ -47,6 +47,9 @@ class FakeMatrixGateway implements MatrixGateway {
   /// Tracks how many times [logout] was invoked.
   int logoutCallCount = 0;
 
+  /// Tracks how many times [hasVerifiedDevice] was called with `forceRefresh: true`.
+  int hasVerifiedDeviceRefreshCount = 0;
+
   bool _loggedIn = false;
   String _userId = '';
   String _homeserver = 'https://matrix.org';
@@ -56,6 +59,9 @@ class FakeMatrixGateway implements MatrixGateway {
 
   int _idSeq = 0;
 
+  /// Underlying trust state keyed by `userId -> deviceId -> _FakeDeviceTrust`
+  /// so unblocking restores the prior `verified` flag.
+  final Map<String, Map<String, _FakeDeviceTrust>> _deviceTrust = {};
   final Map<String, _FakeRoom> _rooms = {};
   final Map<String, SasVerificationSession> _verifications = {};
 
@@ -69,6 +75,21 @@ class FakeMatrixGateway implements MatrixGateway {
       StreamController<SyncStatus>.broadcast();
   final StreamController<SasVerificationSession> _incomingVerificationController =
       StreamController<SasVerificationSession>.broadcast();
+  final StreamController<SasVerificationSession> _verificationUpdatesController =
+      StreamController<SasVerificationSession>.broadcast();
+
+  static const Set<String> _reservedInitialStateTypes = {
+    'm.room.join_rules',
+    'm.room.encryption',
+    'm.room.history_visibility',
+    carpoolRoomTypeStateEvent,
+    carpoolEncryptionPolicyStateEvent,
+  };
+
+  static const List<SasEmoji> _defaultSasEmojis = [
+    SasEmoji(emoji: '🚀', name: 'Rocket'),
+    SasEmoji(emoji: '🔔', name: 'Bell'),
+  ];
 
   String _nextId(String prefix) => '$prefix${_idSeq++}';
 
@@ -89,6 +110,7 @@ class FakeMatrixGateway implements MatrixGateway {
     _syncCompletedController.close();
     _syncStatusController.close();
     _incomingVerificationController.close();
+    _verificationUpdatesController.close();
   }
 
   // --- Test seeding & inspection helpers ---
@@ -122,6 +144,10 @@ class FakeMatrixGateway implements MatrixGateway {
     bool blocked = false,
     String fingerprint = 'ABCD EFGH',
   }) {
+    _deviceTrust.putIfAbsent(userId, () => {})[deviceId] = _FakeDeviceTrust(
+      verified: verified,
+      blocked: blocked,
+    );
     final status = blocked
         ? 'Blocked'
         : (verified ? 'Verified' : 'Unverified');
@@ -136,13 +162,22 @@ class FakeMatrixGateway implements MatrixGateway {
   }
 
   void setUserDeviceVerified(String userId, String deviceId, bool verified) {
+    final trust = _deviceTrust
+        .putIfAbsent(userId, () => {})
+        .putIfAbsent(deviceId, () => _FakeDeviceTrust());
+    trust.verified = verified;
+
     final devices = userDevices.putIfAbsent(userId, () => {});
     final existing = devices[deviceId] ??
         MatrixDevice(deviceId: deviceId, displayName: deviceId);
-    final status = existing.verificationStatus == 'Blocked'
-        ? 'Blocked'
-        : (verified ? 'Verified' : 'Unverified');
-    devices[deviceId] = existing.copyWith(verificationStatus: status);
+    devices[deviceId] = existing.copyWith(
+      verificationStatus: _statusFromTrust(trust),
+    );
+  }
+
+  static String _statusFromTrust(_FakeDeviceTrust trust) {
+    if (trust.blocked) return 'Blocked';
+    return trust.verified ? 'Verified' : 'Unverified';
   }
 
   Future<void> joinRoomAs(String userId, String roomId) async {
@@ -200,6 +235,26 @@ class FakeMatrixGateway implements MatrixGateway {
   void emitIncomingVerification(SasVerificationSession session) {
     _verifications[session.sessionId] = session;
     _incomingVerificationController.add(session);
+    _verificationUpdatesController.add(session);
+  }
+
+  void advanceVerification(
+    String sessionId,
+    SasVerificationState state, {
+    List<SasEmoji>? emojis,
+    String? errorReason,
+  }) {
+    final existing = _verifications[sessionId];
+    if (existing == null) {
+      throw StateError('Unknown fake verification session: $sessionId');
+    }
+    final updated = existing.copyWith(
+      state: state,
+      emojis: emojis ?? existing.emojis,
+      errorReason: errorReason ?? existing.errorReason,
+    );
+    _verifications[sessionId] = updated;
+    _verificationUpdatesController.add(updated);
   }
 
   List<String> spaceChildrenOf(String spaceId) {
@@ -389,6 +444,16 @@ class FakeMatrixGateway implements MatrixGateway {
     Map<String, Map<String, dynamic>> initialState = const {},
     bool isPublic = false,
   }) async {
+    for (final key in initialState.keys) {
+      if (_reservedInitialStateTypes.contains(key)) {
+        throw ArgumentError.value(
+          key,
+          'initialState',
+          'State type "$key" is managed by createRoom parameters.',
+        );
+      }
+    }
+
     final host = Uri.tryParse(_homeserver)?.host ?? 'example.org';
     final roomId = '${_nextId('!room_')}:$host';
     final room = _FakeRoom(
@@ -433,6 +498,9 @@ class FakeMatrixGateway implements MatrixGateway {
       room.stateEvents[carpoolEncryptionPolicyStateEvent] = {
         '': {'verified_devices_only': true},
       };
+      room.stateEvents['m.room.history_visibility'] = {
+        '': {'history_visibility': 'joined'},
+      };
     }
     if (initialPowerLevels != null) {
       room.stateEvents['m.room.power_levels'] = {
@@ -449,6 +517,17 @@ class FakeMatrixGateway implements MatrixGateway {
       room.stateEvents[entry.key] = {
         '': Map<String, dynamic>.from(entry.value),
       };
+      if (entry.key == 'm.room.name') {
+        room.name = entry.value['name'] as String? ?? room.name;
+      }
+      if (entry.key == 'm.room.power_levels') {
+        final users = entry.value['users'];
+        if (users is Map) {
+          users.forEach((k, v) {
+            if (v is int) room.powerLevels[k.toString()] = v;
+          });
+        }
+      }
     }
 
     if (_userId.isNotEmpty) {
@@ -561,9 +640,14 @@ class FakeMatrixGateway implements MatrixGateway {
 
     final room = _requireRoom(roomId);
     if (requireVerifiedDevicesOnly || room.verifiedDevicesOnly) {
+      if (!room.isEncrypted) {
+        throw StateError(
+          'Cannot send $eventType in $roomId: room is not encrypted.',
+        );
+      }
       for (final entry in room.memberships.entries) {
         if (entry.value != 'join' || entry.key == _userId) continue;
-        if (!await hasVerifiedDevice(entry.key)) {
+        if (!await hasVerifiedDevice(entry.key, forceRefresh: true)) {
           throw StateError(
             'Cannot send $eventType in $roomId: ${entry.key} has no verified device.',
           );
@@ -781,7 +865,13 @@ class FakeMatrixGateway implements MatrixGateway {
   bool get isKeyBackupEnabled => keyBackupEnabled;
 
   @override
-  Future<bool> hasVerifiedDevice(String userId) async {
+  Future<bool> hasVerifiedDevice(
+    String userId, {
+    bool forceRefresh = true,
+  }) async {
+    if (forceRefresh) {
+      hasVerifiedDeviceRefreshCount++;
+    }
     final devices = userDevices[userId]?.values;
     if (devices == null || devices.isEmpty) return false;
     return devices.any((d) => d.verificationStatus == 'Verified');
@@ -814,14 +904,12 @@ class FakeMatrixGateway implements MatrixGateway {
       sessionId: sessionId,
       userId: _userId,
       deviceId: targetDeviceId,
-      state: SasVerificationState.askSas,
-      emojis: const [
-        SasEmoji(emoji: '🚀', name: 'Rocket'),
-        SasEmoji(emoji: '🔔', name: 'Bell'),
-      ],
+      state: SasVerificationState.waitingAccept,
+      emojis: const [],
       isIncoming: false,
     );
     _verifications[sessionId] = session;
+    _verificationUpdatesController.add(session);
     return session;
   }
 
@@ -830,25 +918,54 @@ class FakeMatrixGateway implements MatrixGateway {
       _incomingVerificationController.stream;
 
   @override
+  Stream<SasVerificationSession> get verificationUpdates =>
+      _verificationUpdatesController.stream;
+
+  @override
   Future<void> confirmEmojiMatch(SasVerificationSession session) async {
-    final existing = _verifications[session.sessionId] ?? session;
-    final done = existing.copyWith(state: SasVerificationState.done);
-    _verifications[session.sessionId] = done;
-    if (existing.deviceId != null && existing.deviceId!.isNotEmpty) {
-      setUserDeviceVerified(existing.userId, existing.deviceId!, true);
+    final existing = _verifications[session.sessionId];
+    if (existing == null) {
+      throw StateError('Unknown verification session: ${session.sessionId}');
     }
-    if (existing.userId == _userId && _deviceId.isNotEmpty) {
-      setUserDeviceVerified(_userId, _deviceId, true);
+    switch (existing.state) {
+      case SasVerificationState.askAccept:
+        final sasReady = existing.copyWith(
+          state: SasVerificationState.askSas,
+          emojis: existing.emojis.isEmpty ? _defaultSasEmojis : existing.emojis,
+        );
+        _verifications[session.sessionId] = sasReady;
+        _verificationUpdatesController.add(sasReady);
+      case SasVerificationState.askSas:
+        final done = existing.copyWith(state: SasVerificationState.done);
+        _verifications[session.sessionId] = done;
+        if (existing.deviceId != null && existing.deviceId!.isNotEmpty) {
+          setUserDeviceVerified(existing.userId, existing.deviceId!, true);
+        }
+        if (existing.userId == _userId && _deviceId.isNotEmpty) {
+          setUserDeviceVerified(_userId, _deviceId, true);
+        }
+        _verificationUpdatesController.add(done);
+      case SasVerificationState.waitingAccept:
+      case SasVerificationState.waitingSas:
+      case SasVerificationState.done:
+      case SasVerificationState.error:
+      case SasVerificationState.canceled:
+        throw StateError(
+          'Cannot confirm emoji match in verification state ${existing.state}.',
+        );
     }
   }
 
   @override
   Future<void> cancelVerification(SasVerificationSession session) async {
-    final existing = _verifications[session.sessionId] ?? session;
-    _verifications[session.sessionId] = existing.copyWith(
+    final existing = _verifications[session.sessionId];
+    if (existing == null) return;
+    final canceled = existing.copyWith(
       state: SasVerificationState.canceled,
       errorReason: 'Canceled by user',
     );
+    _verifications[session.sessionId] = canceled;
+    _verificationUpdatesController.add(canceled);
   }
 
   @override
@@ -857,9 +974,12 @@ class FakeMatrixGateway implements MatrixGateway {
     if (devices == null || !devices.containsKey(deviceId)) {
       throw StateError('Unknown device: $deviceId');
     }
-    final current = devices[deviceId]!;
-    devices[deviceId] = current.copyWith(
-      verificationStatus: blocked ? 'Blocked' : 'Unverified',
+    final trust = _deviceTrust
+        .putIfAbsent(_userId, () => {})
+        .putIfAbsent(deviceId, () => _FakeDeviceTrust());
+    trust.blocked = blocked;
+    devices[deviceId] = devices[deviceId]!.copyWith(
+      verificationStatus: _statusFromTrust(trust),
     );
   }
 
@@ -890,6 +1010,13 @@ class FakeMatrixGateway implements MatrixGateway {
 
   @override
   Stream<SyncStatus> get syncStatusStream => _syncStatusController.stream;
+}
+
+class _FakeDeviceTrust {
+  bool verified;
+  bool blocked;
+
+  _FakeDeviceTrust({this.verified = false, this.blocked = false});
 }
 
 class _FakeRoom {

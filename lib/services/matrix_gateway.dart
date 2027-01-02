@@ -15,6 +15,14 @@ const String carpoolRoomTypeStateEvent = 'org.carpool.room_type';
 /// State event recording that a room enforces verified-devices-only key sharing.
 const String carpoolEncryptionPolicyStateEvent = 'org.carpool.encryption_policy';
 
+const Set<String> _reservedInitialStateTypes = {
+  'm.room.join_rules',
+  'm.room.encryption',
+  'm.room.history_visibility',
+  carpoolRoomTypeStateEvent,
+  carpoolEncryptionPolicyStateEvent,
+};
+
 /// Authenticated session coordinates returned by [MatrixGateway].
 class GatewayAuthSession {
   final String userId;
@@ -274,13 +282,14 @@ abstract class MatrixGateway {
   // --- Crypto / verification / devices ---
   bool get isCurrentDeviceVerified;
   bool get isKeyBackupEnabled;
-  Future<bool> hasVerifiedDevice(String userId);
+  Future<bool> hasVerifiedDevice(String userId, {bool forceRefresh = true});
   Future<List<MatrixDevice>> listDevices();
   Future<void> unlockSsssAndRestoreBackup(String keyOrPassphrase);
   Future<SasVerificationSession> startEmojiVerification({
     String? targetDeviceId,
   });
   Stream<SasVerificationSession> get incomingVerificationRequests;
+  Stream<SasVerificationSession> get verificationUpdates;
   Future<void> confirmEmojiMatch(SasVerificationSession session);
   Future<void> cancelVerification(SasVerificationSession session);
   Future<void> setDeviceBlocked(String deviceId, bool blocked);
@@ -308,10 +317,12 @@ class SdkMatrixGateway implements MatrixGateway {
       StreamController<matrix.SyncStatus>.broadcast();
   final StreamController<SasVerificationSession> _incomingVerificationController =
       StreamController<SasVerificationSession>.broadcast();
+  final StreamController<SasVerificationSession> _verificationUpdatesController =
+      StreamController<SasVerificationSession>.broadcast();
 
   final List<StreamSubscription<dynamic>> _subscriptions = [];
   matrix.SyncStatus _syncStatus = matrix.SyncStatus.waitingForResponse;
-  Future<void> _verifiedSendChain = Future<void>.value();
+  Future<void> _sendChain = Future<void>.value();
   int _verificationCounter = 0;
 
   SdkMatrixGateway(this.client) {
@@ -328,17 +339,32 @@ class SdkMatrixGateway implements MatrixGateway {
     );
     _subscriptions.add(
       client.onRoomState.stream.listen((entry) {
-        if (entry.state.type != matrix.EventTypes.RoomMember) return;
-        final stateKey = entry.state.stateKey;
-        if (stateKey == null || stateKey.isEmpty) return;
-        final content = entry.state.content;
-        final membership = content['membership'] as String? ?? '';
-        final prevMembership = entry.state is matrix.Event
-            ? ((entry.state as matrix.Event).prevContent?['membership'] as String?)
-            : null;
-        final ts = entry.state is matrix.Event
-            ? (entry.state as matrix.Event).originServerTs.millisecondsSinceEpoch
+        final state = entry.state;
+        final ts = state is matrix.Event
+            ? state.originServerTs.millisecondsSinceEpoch
             : DateTime.now().millisecondsSinceEpoch;
+        if (state.type != matrix.EventTypes.RoomMember) {
+          final eventId = state is matrix.Event ? state.eventId : '';
+          _roomEventsController.add(GatewayRoomEvent(
+            eventId: eventId,
+            roomId: entry.roomId,
+            senderId: state.senderId,
+            type: state.type,
+            stateKey: state.stateKey,
+            content: Map<String, dynamic>.from(state.content),
+            timestampMs: ts,
+            redacted: state is matrix.Event && state.redacted,
+            isUndecrypted: false,
+          ));
+          return;
+        }
+        final stateKey = state.stateKey;
+        if (stateKey == null || stateKey.isEmpty) return;
+        final content = state.content;
+        final membership = content['membership'] as String? ?? '';
+        final prevMembership = state is matrix.Event
+            ? (state.prevContent?['membership'] as String?)
+            : null;
         _memberEventsController.add(GatewayMemberEvent(
           roomId: entry.roomId,
           userId: stateKey,
@@ -363,10 +389,10 @@ class SdkMatrixGateway implements MatrixGateway {
     );
     _subscriptions.add(
       client.onKeyVerificationRequest.stream.listen((request) {
-        final sessionId = _registerVerification(request);
-        _incomingVerificationController.add(
-          _mapVerification(sessionId, request, isIncoming: true),
-        );
+        final sessionId = _registerVerification(request, isIncoming: true);
+        final mapped = _mapVerification(sessionId, request, isIncoming: true);
+        _incomingVerificationController.add(mapped);
+        _verificationUpdatesController.add(mapped);
       }),
     );
   }
@@ -381,6 +407,7 @@ class SdkMatrixGateway implements MatrixGateway {
     _syncCompletedController.close();
     _syncStatusController.close();
     _incomingVerificationController.close();
+    _verificationUpdatesController.close();
   }
 
   void _ensureEmojiMethodEnabled() {
@@ -475,17 +502,12 @@ class SdkMatrixGateway implements MatrixGateway {
     if (homeserverUrl != null && homeserverUrl.isNotEmpty) {
       await discoverHomeserver(homeserverUrl);
     }
-    try {
-      final flows = await client.getLoginFlows();
-      return {
-        'flows': (flows ?? const <matrix.LoginFlow>[])
-            .map((flow) => Map<String, dynamic>.from(flow.toJson()))
-            .toList(),
-      };
-    } catch (e) {
-      debugPrint('Error querying login flows: $e');
-      return {'flows': <Map<String, dynamic>>[]};
-    }
+    final flows = await client.getLoginFlows();
+    return {
+      'flows': (flows ?? const <matrix.LoginFlow>[])
+          .map((flow) => Map<String, dynamic>.from(flow.toJson()))
+          .toList(),
+    };
   }
 
   @override
@@ -602,6 +624,16 @@ class SdkMatrixGateway implements MatrixGateway {
     Map<String, Map<String, dynamic>> initialState = const {},
     bool isPublic = false,
   }) async {
+    for (final key in initialState.keys) {
+      if (_reservedInitialStateTypes.contains(key)) {
+        throw ArgumentError.value(
+          key,
+          'initialState',
+          'State type "$key" is managed by createRoom parameters.',
+        );
+      }
+    }
+
     final creationContent = <String, Object?>{
       if (isSpace)
         'type': 'm.space'
@@ -638,12 +670,18 @@ class SdkMatrixGateway implements MatrixGateway {
           stateKey: '',
           content: {'algorithm': matrix.AlgorithmTypes.megolmV1AesSha2},
         ),
-      if (verifiedDevicesOnly)
+      if (verifiedDevicesOnly) ...[
         matrix.StateEvent(
           type: carpoolEncryptionPolicyStateEvent,
           stateKey: '',
           content: {'verified_devices_only': true},
         ),
+        matrix.StateEvent(
+          type: matrix.EventTypes.HistoryVisibility,
+          stateKey: '',
+          content: {'history_visibility': 'joined'},
+        ),
+      ],
       for (final entry in initialState.entries)
         matrix.StateEvent(
           type: entry.key,
@@ -757,36 +795,50 @@ class SdkMatrixGateway implements MatrixGateway {
     String? txnId,
     bool requireVerifiedDevicesOnly = false,
   }) async {
-    final room = _requireRoom(roomId);
-    final policyVerifiedOnly =
-        room.getState(carpoolEncryptionPolicyStateEvent)?.content['verified_devices_only'] == true;
-    final enforceVerified = requireVerifiedDevicesOnly || policyVerifiedOnly;
-
-    if (!enforceVerified) {
-      final eventId = await room.sendEvent(
-        Map<String, dynamic>.from(content),
-        type: eventType,
-        txid: txnId,
-      );
-      if (eventId == null) {
-        throw StateError('Matrix SDK did not return an event ID for $eventType in $roomId');
-      }
-      return eventId;
-    }
-
-    // Serialize verified-only sends because `client.shareKeysWith` is Client-scoped
-    // in `matrix ^21.0.0`.
-    final completer = Completer<String>();
-    final previous = _verifiedSendChain;
-    _verifiedSendChain = completer.future.then((_) {}, onError: (_) {});
+    // Serialize ALL sends because `client.shareKeysWith` is Client-scoped in
+    // `matrix ^21.0.0`. Running non-enforced sends concurrently with an
+    // enforced send would otherwise race on the global key-sharing policy.
+    final release = Completer<void>();
+    final previous = _sendChain;
+    _sendChain = release.future;
 
     await previous;
     try {
+      final room = _requireRoom(roomId);
+      final policyVerifiedOnly =
+          room.getState(carpoolEncryptionPolicyStateEvent)?.content['verified_devices_only'] == true;
+      final enforceVerified = requireVerifiedDevicesOnly || policyVerifiedOnly;
+
+      if (!enforceVerified) {
+        final eventId = await room.sendEvent(
+          Map<String, dynamic>.from(content),
+          type: eventType,
+          txid: txnId,
+        );
+        if (eventId == null) {
+          throw StateError(
+            'Matrix SDK did not return an event ID for $eventType in $roomId',
+          );
+        }
+        return eventId;
+      }
+
+      if (!room.encrypted) {
+        throw StateError(
+          'Cannot send $eventType in $roomId: room is not encrypted.',
+        );
+      }
+      if (!client.encryptionEnabled) {
+        throw StateError(
+          'Cannot send $eventType in $roomId: client encryption is disabled.',
+        );
+      }
+
       final members = await getJoinedMembers(roomId);
       final selfId = userId;
       for (final member in members) {
         if (member == selfId) continue;
-        final verified = await hasVerifiedDevice(member);
+        final verified = await hasVerifiedDevice(member, forceRefresh: true);
         if (!verified) {
           throw StateError(
             'Cannot send $eventType in $roomId: $member has no verified device.',
@@ -797,22 +849,27 @@ class SdkMatrixGateway implements MatrixGateway {
       final previousPolicy = client.shareKeysWith;
       client.shareKeysWith = matrix.ShareKeysWith.verifiedOnly;
       try {
+        // `displayPendingEvent: false` prevents unencrypted local timeline
+        // placeholders on failed sends. Failures propagate loudly so callers
+        // (e.g. ActiveDriveOutbox) can queue explicitly without silent fallback.
         final eventId = await room.sendEvent(
           Map<String, dynamic>.from(content),
           type: eventType,
           txid: txnId,
+          displayPendingEvent: false,
         );
         if (eventId == null) {
-          throw StateError('Matrix SDK did not return an event ID for $eventType in $roomId');
+          throw StateError(
+            'Matrix SDK did not return an event ID for $eventType in $roomId',
+          );
         }
-        completer.complete(eventId);
+        return eventId;
       } finally {
         client.shareKeysWith = previousPolicy;
       }
-    } catch (e, s) {
-      completer.completeError(e, s);
+    } finally {
+      release.complete();
     }
-    return completer.future;
   }
 
   @override
@@ -936,6 +993,9 @@ class SdkMatrixGateway implements MatrixGateway {
   Future<List<String>> getJoinedMembers(String roomId) async {
     final users = await _requireRoom(roomId).requestParticipants(
       [matrix.Membership.join],
+      false,
+      null,
+      true,
     );
     return users.map((u) => u.id).toList();
   }
@@ -969,8 +1029,11 @@ class SdkMatrixGateway implements MatrixGateway {
   bool get isKeyBackupEnabled => client.encryption?.keyManager.enabled ?? false;
 
   @override
-  Future<bool> hasVerifiedDevice(String userId) async {
-    if (!client.userDeviceKeys.containsKey(userId)) {
+  Future<bool> hasVerifiedDevice(
+    String userId, {
+    bool forceRefresh = true,
+  }) async {
+    if (forceRefresh || !client.userDeviceKeys.containsKey(userId)) {
       await client.updateUserDeviceKeys(additionalUsers: {userId});
     }
     final keys = client.userDeviceKeys[userId]?.deviceKeys.values;
@@ -1045,10 +1108,23 @@ class SdkMatrixGateway implements MatrixGateway {
       var verifiedSecret = false;
       for (final secretType in matrix_crypto.cacheTypes) {
         try {
-          await ssss.getStored(secretType, openKey.keyId, rawKey);
-          verifiedSecret = true;
-        } catch (_) {
-          // Try remaining cached secret types before failing.
+          final decrypted =
+              await ssss.getStored(secretType, openKey.keyId, rawKey);
+          if (decrypted.isNotEmpty) {
+            verifiedSecret = true;
+          }
+        } on Exception catch (e) {
+          final msg = e.toString();
+          if (msg.contains('Bad MAC')) {
+            throw matrix_crypto.InvalidPassphraseException(
+              'Invalid recovery key or passphrase.',
+            );
+          }
+          if (msg.contains('Not found') ||
+              msg.contains('Wrong / unknown key:')) {
+            continue;
+          }
+          rethrow;
         }
       }
       if (!verifiedSecret) {
@@ -1100,8 +1176,10 @@ class SdkMatrixGateway implements MatrixGateway {
     }
 
     final request = await target.startVerification();
-    final sessionId = _registerVerification(request);
-    return _mapVerification(sessionId, request, isIncoming: false);
+    final sessionId = _registerVerification(request, isIncoming: false);
+    final mapped = _mapVerification(sessionId, request, isIncoming: false);
+    _verificationUpdatesController.add(mapped);
+    return mapped;
   }
 
   @override
@@ -1109,24 +1187,41 @@ class SdkMatrixGateway implements MatrixGateway {
       _incomingVerificationController.stream;
 
   @override
+  Stream<SasVerificationSession> get verificationUpdates =>
+      _verificationUpdatesController.stream;
+
+  @override
   Future<void> confirmEmojiMatch(SasVerificationSession session) async {
     final request = _activeVerifications[session.sessionId];
     if (request == null) {
       throw StateError('Unknown verification session: ${session.sessionId}');
     }
-    if (request.state == matrix_crypto.KeyVerificationState.askAccept ||
-        request.state == matrix_crypto.KeyVerificationState.waitingAccept) {
-      await request.acceptVerification();
-      return;
+    switch (request.state) {
+      case matrix_crypto.KeyVerificationState.askAccept:
+        await request.acceptVerification();
+      case matrix_crypto.KeyVerificationState.askChoice:
+        await request.continueVerification(matrix.EventTypes.Sas);
+      case matrix_crypto.KeyVerificationState.askSas:
+        await request.acceptSas();
+      case matrix_crypto.KeyVerificationState.waitingAccept:
+      case matrix_crypto.KeyVerificationState.askSSSS:
+      case matrix_crypto.KeyVerificationState.waitingSas:
+      case matrix_crypto.KeyVerificationState.showQRSuccess:
+      case matrix_crypto.KeyVerificationState.confirmQRScan:
+      case matrix_crypto.KeyVerificationState.done:
+      case matrix_crypto.KeyVerificationState.error:
+        throw StateError(
+          'Cannot confirm emoji match in verification state ${request.state}.',
+        );
     }
-    await request.acceptSas();
   }
 
   @override
   Future<void> cancelVerification(SasVerificationSession session) async {
-    final request = _activeVerifications.remove(session.sessionId);
+    final request = _activeVerifications[session.sessionId];
     if (request == null) return;
     await request.cancel();
+    _activeVerifications.remove(session.sessionId);
   }
 
   @override
@@ -1169,9 +1264,24 @@ class SdkMatrixGateway implements MatrixGateway {
   @override
   Stream<matrix.SyncStatus> get syncStatusStream => _syncStatusController.stream;
 
-  String _registerVerification(matrix_crypto.KeyVerification request) {
+  String _registerVerification(
+    matrix_crypto.KeyVerification request, {
+    required bool isIncoming,
+  }) {
     final id = request.transactionId ?? 'sas_${_verificationCounter++}';
     _activeVerifications[id] = request;
+    final previousOnUpdate = request.onUpdate;
+    request.onUpdate = () {
+      previousOnUpdate?.call();
+      if (!_verificationUpdatesController.isClosed) {
+        _verificationUpdatesController.add(
+          _mapVerification(id, request, isIncoming: isIncoming),
+        );
+      }
+      if (request.isDone) {
+        _activeVerifications.remove(id);
+      }
+    };
     return id;
   }
 

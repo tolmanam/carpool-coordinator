@@ -429,5 +429,249 @@ void main() {
         throwsException,
       );
     });
+
+    test('rejects unencrypted room on verified-devices-only send (explicit and policy)', () async {
+      await gateway.loginPassword(
+        username: '@parent:example.org',
+        password: 'pw',
+        homeserverUrl: 'https://matrix.example.org',
+      );
+      gateway.addUserDevice(
+        '@parent:example.org',
+        'PARENT_DEV',
+        verified: true,
+      );
+      gateway.addUserDevice(
+        '@driver:example.org',
+        'DRIVER_DEV',
+        verified: true,
+      );
+
+      final plainRoom = await gateway.createRoom(
+        name: 'Plain Room',
+        enableEncryption: false,
+      );
+      await gateway.joinRoomAs('@driver:example.org', plainRoom);
+
+      await expectLater(
+        gateway.sendTimelineEvent(
+          plainRoom,
+          'org.carpool.pii_grant',
+          {'address_text': '123 Maple St'},
+          requireVerifiedDevicesOnly: true,
+        ),
+        throwsStateError,
+      );
+
+      final badPolicyRoom = await gateway.createRoom(
+        name: 'Bad Policy Room',
+        enableEncryption: false,
+        verifiedDevicesOnly: true,
+      );
+      await gateway.joinRoomAs('@driver:example.org', badPolicyRoom);
+
+      await expectLater(
+        gateway.sendTimelineEvent(
+          badPolicyRoom,
+          'org.carpool.location',
+          {'lat': 37.77},
+        ),
+        throwsStateError,
+      );
+    });
+
+    test('streams SAS emoji verification transitions, rejects invalid confirm states, and handles cancel/error', () async {
+      await gateway.loginPassword(
+        username: '@alice:example.org',
+        password: 'pw',
+        homeserverUrl: 'https://matrix.example.org',
+      );
+      final updates = <SasVerificationSession>[];
+      final sub = gateway.verificationUpdates.listen(updates.add);
+
+      final started = await gateway.startEmojiVerification(
+        targetDeviceId: gateway.deviceId,
+      );
+      expect(started.state, equals(SasVerificationState.waitingAccept));
+      expect(started.emojis, isEmpty);
+
+      // Must not accept while still waiting for peer accept.
+      await expectLater(
+        gateway.confirmEmojiMatch(started),
+        throwsStateError,
+      );
+
+      gateway.advanceVerification(
+        started.sessionId,
+        SasVerificationState.askAccept,
+      );
+      await gateway.confirmEmojiMatch(started);
+      await gateway.confirmEmojiMatch(started);
+      await pumpEventQueue();
+
+      expect(gateway.isCurrentDeviceVerified, isTrue);
+      expect(
+        updates.map((u) => u.state).toList(),
+        equals([
+          SasVerificationState.waitingAccept,
+          SasVerificationState.askAccept,
+          SasVerificationState.askSas,
+          SasVerificationState.done,
+        ]),
+      );
+      expect(updates[2].emojis, isNotEmpty);
+
+      // Cannot confirm again once done.
+      await expectLater(
+        gateway.confirmEmojiMatch(started),
+        throwsStateError,
+      );
+
+      // Cancel emits canceled state; error transition emits error state.
+      final second = await gateway.startEmojiVerification(
+        targetDeviceId: gateway.deviceId,
+      );
+      await gateway.cancelVerification(second);
+      await pumpEventQueue();
+      expect(updates.last.state, equals(SasVerificationState.canceled));
+
+      final third = await gateway.startEmojiVerification(
+        targetDeviceId: gateway.deviceId,
+      );
+      gateway.advanceVerification(
+        third.sessionId,
+        SasVerificationState.error,
+        errorReason: 'mismatched',
+      );
+      await pumpEventQueue();
+      expect(updates.last.state, equals(SasVerificationState.error));
+      expect(updates.last.errorReason, equals('mismatched'));
+
+      await sub.cancel();
+    });
+
+    test('forces device-key refresh on verified-only send and preserves Verified across block/unblock', () async {
+      await gateway.loginPassword(
+        username: '@parent:example.org',
+        password: 'pw',
+        homeserverUrl: 'https://matrix.example.org',
+      );
+      final currentId = gateway.deviceId;
+      gateway.setUserDeviceVerified('@parent:example.org', currentId, true);
+      gateway.addUserDevice(
+        '@parent:example.org',
+        'UNVERIFIED_DEV',
+        verified: false,
+      );
+
+      await gateway.setDeviceBlocked(currentId, true);
+      var devices = await gateway.listDevices();
+      expect(
+        devices.firstWhere((d) => d.deviceId == currentId).verificationStatus,
+        equals('Blocked'),
+      );
+      await gateway.setDeviceBlocked(currentId, false);
+      devices = await gateway.listDevices();
+      expect(
+        devices.firstWhere((d) => d.deviceId == currentId).verificationStatus,
+        equals('Verified'),
+      );
+
+      await gateway.setDeviceBlocked('UNVERIFIED_DEV', true);
+      await gateway.setDeviceBlocked('UNVERIFIED_DEV', false);
+      devices = await gateway.listDevices();
+      expect(
+        devices
+            .firstWhere((d) => d.deviceId == 'UNVERIFIED_DEV')
+            .verificationStatus,
+        equals('Unverified'),
+      );
+
+      gateway.addUserDevice(
+        '@driver:example.org',
+        'DRIVER_DEV',
+        verified: true,
+      );
+      final roomId = await gateway.createRoom(
+        name: 'Route GPS',
+        enableEncryption: true,
+        verifiedDevicesOnly: true,
+      );
+      await gateway.joinRoomAs('@driver:example.org', roomId);
+
+      final before = gateway.hasVerifiedDeviceRefreshCount;
+      await gateway.sendTimelineEvent(
+        roomId,
+        'org.carpool.location',
+        {'lat': 37.77},
+      );
+      expect(gateway.hasVerifiedDeviceRefreshCount, equals(before + 1));
+    });
+
+    test('createRoom rejects reserved initialState keys, sets history_visibility, and mirrors name/power_levels', () async {
+      await gateway.loginPassword(
+        username: '@parent:example.org',
+        password: 'pw',
+        homeserverUrl: 'https://matrix.example.org',
+      );
+
+      for (final reserved in [
+        'm.room.join_rules',
+        'm.room.encryption',
+        'm.room.history_visibility',
+        carpoolRoomTypeStateEvent,
+        carpoolEncryptionPolicyStateEvent,
+      ]) {
+        await expectLater(
+          gateway.createRoom(
+            initialState: {reserved: {'bad': true}},
+          ),
+          throwsArgumentError,
+        );
+      }
+
+      final secureRoom = await gateway.createRoom(
+        enableEncryption: true,
+        verifiedDevicesOnly: true,
+        initialState: {
+          'm.room.name': {'name': 'Mirrored Name'},
+          'm.room.power_levels': {
+            'users': {'@helper:example.org': 50},
+          },
+        },
+      );
+
+      expect(await gateway.roomName(secureRoom), equals('Mirrored Name'));
+      expect(
+        await gateway.getPowerLevel(secureRoom, '@helper:example.org'),
+        equals(50),
+      );
+      expect(
+        await gateway.getRoomState(secureRoom, 'm.room.history_visibility'),
+        equals({'history_visibility': 'joined'}),
+      );
+    });
+
+    test('getLoginFlows propagates CORS/network errors instead of returning empty flows', () async {
+      final db = DatabaseService();
+      await db.initDatabase(inMemoryPath: inMemoryDatabasePath);
+      final service = MatrixSessionService(
+        gateway: gateway,
+        dbService: db,
+        ssoRedirectHelper: UriSsoRedirectHelper(
+          Uri.parse('https://app.carpool.example/callback'),
+        ),
+      );
+      try {
+        gateway.throwCorsOnNextRequest = true;
+        await expectLater(
+          service.getLoginFlows(homeserverUrl: 'https://blocked.example.org'),
+          throwsException,
+        );
+      } finally {
+        service.dispose();
+        await db.db.close();
+      }
+    });
   });
 }
