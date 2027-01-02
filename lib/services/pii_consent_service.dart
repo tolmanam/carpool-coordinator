@@ -222,6 +222,16 @@ class PiiConsentService extends ChangeNotifier {
     super.dispose();
   }
 
+  /// Clears all in-memory grant and subspace caches across logout/session teardown.
+  void resetSession() {
+    _grantsSpaceByFamily.clear();
+    _knownGrantRoomMeta.clear();
+    _activeGrants.clear();
+    _grantStatusByRoomId.clear();
+    _grantMetaLoaded = false;
+    _notifyIfAlive();
+  }
+
   void _notifyIfAlive() {
     if (!_disposed) {
       notifyListeners();
@@ -985,7 +995,28 @@ class PiiConsentService extends ChangeNotifier {
     final joinedRooms = await gateway.listRooms(memberships: const ['join']);
     final joinedGrantRoomIds = <String>{};
     final latestActiveByScope = <_GrantScopeKey, _ResolvedGrantRoom>{};
-    final seenScopes = <_GrantScopeKey>{};
+    final roomsToDeleteByScope = <_GrantScopeKey, Set<String>>{};
+    final existingOwnersByScope = <_GrantScopeKey, List<ConsentedPiiRecord>>{};
+
+    Future<bool> conflictsWithExistingOwner(
+      _GrantScopeKey scope,
+      String roomId,
+      String senderId,
+    ) async {
+      final existing = existingOwnersByScope[scope] ??=
+          await dbService.getConsentedPiiForGrant(
+        familyRoomId: scope.familyRoomId,
+        circleRoomId: scope.circleRoomId,
+        driverUserId: scope.driverUserId,
+      );
+      return existing.any(
+        (row) =>
+            row.grantRoomId.isNotEmpty &&
+            row.grantRoomId != roomId &&
+            row.senderId.isNotEmpty &&
+            row.senderId != senderId,
+      );
+    }
 
     for (final room in joinedRooms) {
       if (room.roomType != carpoolPiiGrantRoomType) continue;
@@ -993,12 +1024,22 @@ class PiiConsentService extends ChangeNotifier {
 
       final resolved = await _resolveJoinedGrantRoom(room.roomId);
       if (resolved == null) continue;
-      seenScopes.add(resolved.meta.scope);
+      roomsToDeleteByScope
+          .putIfAbsent(resolved.meta.scope, () => <String>{})
+          .add(resolved.roomId);
 
       final latest = resolved.latestValid;
       if (latest == null ||
           latest.type != carpoolPiiGrantEventType ||
           latest.content['children'] is! Map) {
+        continue;
+      }
+
+      if (await conflictsWithExistingOwner(
+        resolved.meta.scope,
+        resolved.roomId,
+        latest.senderId.trim(),
+      )) {
         continue;
       }
 
@@ -1010,16 +1051,24 @@ class PiiConsentService extends ChangeNotifier {
 
     var changed = false;
     for (final resolved in latestActiveByScope.values) {
-      await _applyGrantEventToCache(resolved.meta, resolved.latestValid!);
-      changed = true;
+      final applied = await _applyGrantEventToCache(
+        resolved.roomId,
+        resolved.meta,
+        resolved.latestValid!,
+      );
+      if (applied) {
+        changed = true;
+      }
     }
 
-    // Collect scopes of revoked/empty joined rooms, left/banned rooms, and
-    // previously observed grant rooms no longer joined.
-    final scopesToDelete = <_GrantScopeKey>{
-      for (final scope in seenScopes)
-        if (!latestActiveByScope.containsKey(scope)) scope,
-    };
+    // Collect room IDs of revoked/empty joined rooms, left/banned rooms, and
+    // previously observed grant rooms no longer joined (scoped strictly to each
+    // room so one grant room can never wipe rows owned by another room/sender).
+    final deletesToRun = <({_GrantScopeKey scope, String roomId})>[
+      for (final entry in roomsToDeleteByScope.entries)
+        if (!latestActiveByScope.containsKey(entry.key))
+          for (final roomId in entry.value) (scope: entry.key, roomId: roomId),
+    ];
 
     final roomsToForget = <String>[];
     final leftRooms =
@@ -1030,7 +1079,7 @@ class PiiConsentService extends ChangeNotifier {
           await _getGrantRoomMeta(room.roomId, allowRemoteFetch: true);
       if (meta == null || meta.driverUserId != gateway.userId) continue;
       if (!latestActiveByScope.containsKey(meta.scope)) {
-        scopesToDelete.add(meta.scope);
+        deletesToRun.add((scope: meta.scope, roomId: room.roomId));
         roomsToForget.add(room.roomId);
       }
     }
@@ -1039,16 +1088,17 @@ class PiiConsentService extends ChangeNotifier {
       if (joinedGrantRoomIds.contains(entry.key)) continue;
       if (entry.value.driverUserId != gateway.userId) continue;
       if (!latestActiveByScope.containsKey(entry.value.scope)) {
-        scopesToDelete.add(entry.value.scope);
+        deletesToRun.add((scope: entry.value.scope, roomId: entry.key));
         roomsToForget.add(entry.key);
       }
     }
 
-    for (final scope in scopesToDelete) {
+    for (final target in deletesToRun) {
       await dbService.deleteConsentedPiiForGrant(
-        familyRoomId: scope.familyRoomId,
-        circleRoomId: scope.circleRoomId,
-        driverUserId: scope.driverUserId,
+        familyRoomId: target.scope.familyRoomId,
+        circleRoomId: target.scope.circleRoomId,
+        driverUserId: target.scope.driverUserId,
+        grantRoomId: target.roomId,
       );
       changed = true;
     }
@@ -1109,10 +1159,12 @@ class PiiConsentService extends ChangeNotifier {
     );
   }
 
-  Future<void> _applyGrantEventToCache(
+  Future<bool> _applyGrantEventToCache(
+    String grantRoomId,
     _GrantRoomMeta meta,
     GatewayRoomEvent event,
   ) async {
+    final senderId = event.senderId.trim();
     final rawChildren = event.content['children'] as Map;
     final updatedAt =
         (event.content['updated_at'] as num?)?.toInt() ?? event.timestampMs;
@@ -1133,6 +1185,8 @@ class PiiConsentService extends ChangeNotifier {
         circleRoomId: meta.circleRoomId,
         memberId: childId,
         driverUserId: meta.driverUserId,
+        grantRoomId: grantRoomId,
+        senderId: senderId,
         grantedFields: grantedFields,
         addressText:
             hasAddress ? (childMap['address_text'] as String? ?? '') : '',
@@ -1151,10 +1205,12 @@ class PiiConsentService extends ChangeNotifier {
       ));
     }
 
-    await dbService.replaceConsentedPiiForGrant(
+    return dbService.replaceConsentedPiiForGrant(
       familyRoomId: meta.familyRoomId,
       circleRoomId: meta.circleRoomId,
       driverUserId: meta.driverUserId,
+      grantRoomId: grantRoomId,
+      senderId: senderId,
       records: records,
     );
   }
@@ -1173,6 +1229,16 @@ class PiiConsentService extends ChangeNotifier {
     }
     final senderPl = await gateway.getPowerLevel(roomId, senderId);
     if (senderPl < _minSenderPowerLevel) return false;
+
+    try {
+      final circleMembers = await gateway.getJoinedMembers(meta.circleRoomId);
+      if (!circleMembers.contains(senderId)) return false;
+    } on StateError {
+      return false;
+    } catch (e) {
+      if (_isForbiddenError(e)) return false;
+      rethrow;
+    }
 
     final claimedGrantRoom = event.content['grant_room_id'];
     if (claimedGrantRoom is! String || claimedGrantRoom.trim() != roomId) {

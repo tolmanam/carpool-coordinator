@@ -20,6 +20,7 @@ class ActiveDriveOutbox extends ChangeNotifier {
   Future<void>? _activeFlush;
   final Set<String> _deactivatedRoomIds = {};
   int _idSequence = 0;
+  int _sessionEpoch = 0;
   bool _disposed = false;
 
   bool get isFlushing => _activeFlush != null;
@@ -47,6 +48,14 @@ class ActiveDriveOutbox extends ChangeNotifier {
     _syncSubscription?.cancel();
     _syncSubscription = null;
     super.dispose();
+  }
+
+  /// Clears deactivated room guards and resets in-flight flush state across logout.
+  void resetSession() {
+    _sessionEpoch++;
+    _deactivatedRoomIds.clear();
+    _activeFlush = null;
+    _notifyIfAlive();
   }
 
   void _notifyIfAlive() {
@@ -160,23 +169,30 @@ class ActiveDriveOutbox extends ChangeNotifier {
   }
 
   Future<void> _runFlush() async {
-    while (!_disposed && gateway.isLoggedIn) {
+    final epoch = _sessionEpoch;
+    while (!_disposed && epoch == _sessionEpoch && gateway.isLoggedIn) {
       final pending = await dbService.getPendingEvents();
-      if (pending.isEmpty || _disposed || !gateway.isLoggedIn) {
+      if (pending.isEmpty ||
+          _disposed ||
+          epoch != _sessionEpoch ||
+          !gateway.isLoggedIn) {
         break;
       }
 
       final joinedRooms = await gateway.listRooms(memberships: const ['join']);
       final joinedRoomIds = joinedRooms.map((r) => r.roomId).toSet();
 
-      if (_disposed || !gateway.isLoggedIn) {
+      if (_disposed || epoch != _sessionEpoch || !gateway.isLoggedIn) {
         break;
       }
 
       // Re-verify the head row still exists in SQLite in case purgeAllData() or
       // clearForRoom() ran while awaiting listRooms().
       final currentPending = await dbService.getPendingEvents();
-      if (currentPending.isEmpty || _disposed || !gateway.isLoggedIn) {
+      if (currentPending.isEmpty ||
+          _disposed ||
+          epoch != _sessionEpoch ||
+          !gateway.isLoggedIn) {
         break;
       }
 

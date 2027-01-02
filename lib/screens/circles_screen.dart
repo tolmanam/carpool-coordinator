@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:file_picker/file_picker.dart';
@@ -44,6 +45,10 @@ class _CirclesScreenState extends State<CirclesScreen> {
   bool _isLoading = true;
   bool _isSyncingIcal = false;
 
+  CarpoolMatrixService? _carpoolService;
+  Timer? _carpoolRefreshDebounce;
+  String? _loadedOrgId;
+
   @override
   void initState() {
     super.initState();
@@ -51,7 +56,32 @@ class _CirclesScreenState extends State<CirclesScreen> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+    if (!identical(_carpoolService, carpool)) {
+      _carpoolService?.removeListener(_onCarpoolChanged);
+      _carpoolService = carpool;
+      _carpoolService?.addListener(_onCarpoolChanged);
+    }
+  }
+
+  void _onCarpoolChanged() {
+    _carpoolRefreshDebounce?.cancel();
+    _carpoolRefreshDebounce = Timer(const Duration(milliseconds: 150), () {
+      if (!mounted) return;
+      unawaited(
+        _loadData(fromSync: true).catchError((Object e) {
+          debugPrint('CirclesScreen sync refresh failed: $e');
+        }),
+      );
+    });
+  }
+
+  @override
   void dispose() {
+    _carpoolRefreshDebounce?.cancel();
+    _carpoolService?.removeListener(_onCarpoolChanged);
     _orgNameController.dispose();
     _orgIcalController.dispose();
     _circleNameController.dispose();
@@ -61,13 +91,20 @@ class _CirclesScreenState extends State<CirclesScreen> {
     super.dispose();
   }
 
+  void _showErrorSnackBar(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
   String _orgSpaceId(Organization org) =>
       org.matrixSpaceId.isNotEmpty ? org.matrixSpaceId : org.orgId;
 
   String _circleRoomId(CarpoolCircle circle) =>
       circle.matrixRoomId.isNotEmpty ? circle.matrixRoomId : circle.circleId;
 
-  Future<void> _loadData() async {
+  Future<void> _loadData({bool fromSync = false}) async {
     final db = Provider.of<DatabaseService>(context, listen: false);
     final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
 
@@ -92,10 +129,16 @@ class _CirclesScreenState extends State<CirclesScreen> {
                   _organizations.any((o) => o.orgId == _selectedOrg!.orgId)
               ? _organizations.firstWhere((o) => o.orgId == _selectedOrg!.orgId)
               : _organizations.first;
-          _orgIcalController.text = _selectedOrg!.icalFeedUrl;
+          if (!fromSync || _selectedOrg!.orgId != _loadedOrgId) {
+            _orgIcalController.text = _selectedOrg!.icalFeedUrl;
+          }
+          _loadedOrgId = _selectedOrg!.orgId;
         } else {
           _selectedOrg = null;
-          _orgIcalController.clear();
+          _loadedOrgId = null;
+          if (!fromSync) {
+            _orgIcalController.clear();
+          }
           _carpoolCircles = [];
           _selectedCircle = null;
           _pendingKnocks = [];
@@ -277,30 +320,34 @@ class _CirclesScreenState extends State<CirclesScreen> {
     final circleRoomId =
         _selectedCircle != null ? _circleRoomId(_selectedCircle!) : '';
 
-    final isParticipant = _orgParticipants.any((p) => p.memberId == memberId);
-    if (isParticipant) {
-      await db.deleteOrgParticipant(_selectedOrg!.orgId, memberId);
-    } else {
-      await db.insertOrgParticipant(
-        OrganizationParticipant(
-          id: '${_selectedOrg!.orgId}_$memberId',
-          orgId: _selectedOrg!.orgId,
-          memberId: memberId,
-          circleId: _selectedCircle?.circleId ?? '',
-          circleRoomId: circleRoomId,
-        ),
-      );
-    }
+    try {
+      final isParticipant = _orgParticipants.any((p) => p.memberId == memberId);
+      if (isParticipant) {
+        await db.deleteOrgParticipant(_selectedOrg!.orgId, memberId);
+      } else {
+        await db.insertOrgParticipant(
+          OrganizationParticipant(
+            id: '${_selectedOrg!.orgId}_$memberId',
+            orgId: _selectedOrg!.orgId,
+            memberId: memberId,
+            circleId: _selectedCircle?.circleId ?? '',
+            circleRoomId: circleRoomId,
+          ),
+        );
+      }
 
-    final updated = await db.getOrgParticipants(_selectedOrg!.orgId);
-    if (circleRoomId.isNotEmpty) {
-      await carpool.publishOrgParticipants(
-        circleRoomId: circleRoomId,
-        scheduleId: _selectedOrg!.orgId,
-        participants: updated,
-      );
+      final updated = await db.getOrgParticipants(_selectedOrg!.orgId);
+      if (circleRoomId.isNotEmpty) {
+        await carpool.publishOrgParticipants(
+          circleRoomId: circleRoomId,
+          scheduleId: _selectedOrg!.orgId,
+          participants: updated,
+        );
+      }
+      await _loadOrgDetails(_selectedOrg!.orgId);
+    } catch (e) {
+      _showErrorSnackBar('Failed to update participants: $e');
     }
-    await _loadOrgDetails(_selectedOrg!.orgId);
   }
 
   Future<void> _handleSendChatMessage() async {
@@ -560,39 +607,15 @@ class _CirclesScreenState extends State<CirclesScreen> {
         ? _circleRoomId(_selectedCircle!)
         : _orgSpaceId(org);
     final roomTitle = _selectedCircle?.name ?? org.name;
-    final controller = TextEditingController();
 
-    showDialog<void>(
+    showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Invite to $roomTitle'),
-        content: TextField(
-          controller: controller,
-          decoration: const InputDecoration(
-            labelText: 'Matrix ID (@user:server) or Email',
-            border: OutlineInputBorder(),
-            prefixIcon: Icon(Icons.person_add),
-          ),
-          autofocus: true,
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              final target = controller.text.trim();
-              Navigator.pop(ctx);
-              if (target.isNotEmpty) {
-                _sendInviteToTarget(roomId, roomTitle, target);
-              }
-            },
-            child: const Text('Send Invitation'),
-          ),
-        ],
-      ),
-    ).whenComplete(controller.dispose);
+      builder: (_) => _InviteMemberDialog(roomTitle: roomTitle),
+    ).then((target) {
+      if (target != null && target.isNotEmpty && mounted) {
+        unawaited(_sendInviteToTarget(roomId, roomTitle, target));
+      }
+    });
   }
 
   void _handlePromoteLeaderDialog() {
@@ -601,58 +624,24 @@ class _CirclesScreenState extends State<CirclesScreen> {
         : (_selectedOrg != null ? _orgSpaceId(_selectedOrg!) : '');
     if (roomId.isEmpty) return;
 
-    final userController = TextEditingController();
-
-    showDialog(
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+    showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Promote Co-Coordinator / Leadership Handoff'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-              'Enter the Matrix User ID of the member to grant moderation/admin power levels (m.room.power_levels):',
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: userController,
-              decoration: const InputDecoration(
-                labelText: 'Matrix User ID (@user:domain)',
-                border: OutlineInputBorder(),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              final targetUser = userController.text.trim();
-              if (targetUser.isNotEmpty) {
-                final carpool =
-                    Provider.of<CarpoolMatrixService>(context, listen: false);
-                await carpool.updateRoomPowerLevels(roomId, targetUser, 50);
-                if (ctx.mounted) {
-                  final messenger = ScaffoldMessenger.of(ctx);
-                  Navigator.pop(ctx);
-                  messenger.showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        'Granted Co-Coordinator power level to $targetUser',
-                      ),
-                    ),
-                  );
-                }
-              }
-            },
-            child: const Text('Grant Co-Coordinator'),
-          ),
-        ],
+      builder: (_) => _PromoteLeaderDialog(
+        roomId: roomId,
+        carpool: carpool,
       ),
-    ).whenComplete(userController.dispose);
+    ).then((promotedUser) {
+      if (promotedUser != null && promotedUser.isNotEmpty && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Granted Co-Coordinator power level to $promotedUser',
+            ),
+          ),
+        );
+      }
+    });
   }
 
   Future<void> _sendInviteToTarget(
@@ -788,7 +777,12 @@ class _CirclesScreenState extends State<CirclesScreen> {
                         _organizations.firstWhere((o) => o.orgId == val);
                     _orgIcalController.text = _selectedOrg!.icalFeedUrl;
                   });
-                  _loadOrgDetails(_selectedOrg!.orgId);
+                  _loadedOrgId = _selectedOrg!.orgId;
+                  unawaited(
+                    _loadOrgDetails(_selectedOrg!.orgId).catchError((Object e) {
+                      _showErrorSnackBar('Failed to load organization: $e');
+                    }),
+                  );
                 }
               },
             ),
@@ -901,7 +895,9 @@ class _CirclesScreenState extends State<CirclesScreen> {
                             icon: const Icon(Icons.refresh, size: 20),
                             tooltip: 'Refresh Join Requests',
                             onPressed: () =>
-                                _loadOrgDetails(_selectedOrg!.orgId),
+                                unawaited(_loadOrgDetails(_selectedOrg!.orgId).catchError((Object e) {
+                                  _showErrorSnackBar('Failed to refresh join requests: $e');
+                                })),
                           ),
                         ],
                       ),
@@ -1022,8 +1018,14 @@ class _CirclesScreenState extends State<CirclesScreen> {
                                 _selectedCircle = _carpoolCircles
                                     .firstWhere((c) => c.circleId == val);
                               });
-                              _loadChatMessages(
-                                _circleRoomId(_selectedCircle!),
+                              unawaited(
+                                _loadChatMessages(
+                                  _circleRoomId(_selectedCircle!),
+                                ).catchError((Object e) {
+                                  _showErrorSnackBar(
+                                    'Failed to load chat messages: $e',
+                                  );
+                                }),
                               );
                             }
                           },
@@ -1272,6 +1274,128 @@ class _CirclesScreenState extends State<CirclesScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _InviteMemberDialog extends StatefulWidget {
+  final String roomTitle;
+
+  const _InviteMemberDialog({required this.roomTitle});
+
+  @override
+  State<_InviteMemberDialog> createState() => _InviteMemberDialogState();
+}
+
+class _InviteMemberDialogState extends State<_InviteMemberDialog> {
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text('Invite to ${widget.roomTitle}'),
+      content: TextField(
+        controller: _controller,
+        decoration: const InputDecoration(
+          labelText: 'Matrix ID (@user:server) or Email',
+          border: OutlineInputBorder(),
+          prefixIcon: Icon(Icons.person_add),
+        ),
+        autofocus: true,
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: () => Navigator.pop(context, _controller.text.trim()),
+          child: const Text('Send Invitation'),
+        ),
+      ],
+    );
+  }
+}
+
+class _PromoteLeaderDialog extends StatefulWidget {
+  final String roomId;
+  final CarpoolMatrixService carpool;
+
+  const _PromoteLeaderDialog({
+    required this.roomId,
+    required this.carpool,
+  });
+
+  @override
+  State<_PromoteLeaderDialog> createState() => _PromoteLeaderDialogState();
+}
+
+class _PromoteLeaderDialogState extends State<_PromoteLeaderDialog> {
+  final _userController = TextEditingController();
+  bool _isSubmitting = false;
+
+  @override
+  void dispose() {
+    _userController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final targetUser = _userController.text.trim();
+    if (targetUser.isEmpty) return;
+
+    setState(() => _isSubmitting = true);
+    try {
+      await widget.carpool.updateRoomPowerLevels(widget.roomId, targetUser, 50);
+      if (mounted) {
+        Navigator.pop(context, targetUser);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isSubmitting = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to promote co-coordinator: $e')),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Promote Co-Coordinator / Leadership Handoff'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text(
+            'Enter the Matrix User ID of the member to grant moderation/admin power levels (m.room.power_levels):',
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _userController,
+            decoration: const InputDecoration(
+              labelText: 'Matrix User ID (@user:domain)',
+              border: OutlineInputBorder(),
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isSubmitting ? null : () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: _isSubmitting ? null : _submit,
+          child: const Text('Grant Co-Coordinator'),
+        ),
+      ],
     );
   }
 }

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -82,6 +84,15 @@ void main() async {
     activeRouteRoomService: activeRouteRoomService,
   );
 
+  sessionService.onLoggedOut = () {
+    backgroundStreamingService.resetSession();
+    activeRouteRoomService.resetSession();
+    activeDriveOutbox.resetSession();
+    piiConsentService.resetSession();
+    carpoolMatrixService.resetSession();
+    verificationService.resetSession();
+  };
+
   carpoolMatrixService.startSyncIngestion();
   piiConsentService.startGrantSyncIngestion();
 
@@ -89,6 +100,15 @@ void main() async {
   if (sessionService.isLoggedIn) {
     await carpoolMatrixService.hydrateActiveFamilyRoom();
   }
+
+  var wasLoggedIn = sessionService.isLoggedIn;
+  sessionService.addListener(() {
+    final isLoggedIn = sessionService.isLoggedIn;
+    if (isLoggedIn && !wasLoggedIn) {
+      unawaited(carpoolMatrixService.hydrateActiveFamilyRoom());
+    }
+    wasLoggedIn = isLoggedIn;
+  });
 
   runApp(
     MultiProvider(

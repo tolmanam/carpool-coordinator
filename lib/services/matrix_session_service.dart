@@ -25,6 +25,10 @@ class MatrixSessionService extends ChangeNotifier {
   String _notificationSound = 'Default'; // 'Default' | 'Chime' | 'Mute'
   SyncStatus _syncStatus;
 
+  /// Optional hook invoked after [logout] purges local storage and resets
+  /// session state so sibling services can clear in-memory caches and timers.
+  FutureOr<void> Function()? onLoggedOut;
+
   StreamSubscription<SyncStatus>? _syncStatusSubscription;
 
   bool get isLoggedIn => _isLoggedIn;
@@ -40,6 +44,7 @@ class MatrixSessionService extends ChangeNotifier {
     required this.dbService,
     required this.ssoRedirectHelper,
     String defaultHomeserver = 'https://matrix.org',
+    this.onLoggedOut,
   })  : _defaultHomeserver = _cleanUrl(defaultHomeserver),
         _homeserver = _cleanUrl(defaultHomeserver),
         _syncStatus = gateway.syncStatus {
@@ -214,6 +219,7 @@ class MatrixSessionService extends ChangeNotifier {
       await dbService.purgeAllData();
       _resetState();
       _syncStatus = gateway.syncStatus;
+      await onLoggedOut?.call();
       notifyListeners();
     }
   }

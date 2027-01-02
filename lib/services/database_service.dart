@@ -217,6 +217,8 @@ class DatabaseService extends ChangeNotifier {
             circle_room_id TEXT NOT NULL,
             member_id TEXT NOT NULL,
             driver_user_id TEXT NOT NULL,
+            grant_room_id TEXT NOT NULL DEFAULT '',
+            sender_id TEXT NOT NULL DEFAULT '',
             granted_fields TEXT NOT NULL,
             address_text TEXT,
             latitude REAL,
@@ -549,6 +551,19 @@ class DatabaseService extends ChangeNotifier {
     return null;
   }
 
+  Future<List<ConsentedPiiRecord>> getConsentedPiiForGrant({
+    required String familyRoomId,
+    required String circleRoomId,
+    required String driverUserId,
+  }) async {
+    final res = await db.query(
+      'consented_pii_cache',
+      where: 'family_room_id = ? AND circle_room_id = ? AND driver_user_id = ?',
+      whereArgs: [familyRoomId, circleRoomId, driverUserId],
+    );
+    return res.map((m) => ConsentedPiiRecord.fromMap(m)).toList();
+  }
+
   Future<void> deleteConsentedPiiForCircle(String circleRoomId) async {
     await db.delete(
       'consented_pii_cache',
@@ -562,19 +577,39 @@ class DatabaseService extends ChangeNotifier {
     required String familyRoomId,
     required String circleRoomId,
     required String driverUserId,
+    String? grantRoomId,
+    String? senderId,
   }) async {
+    final whereClauses = <String>[
+      'family_room_id = ?',
+      'circle_room_id = ?',
+      'driver_user_id = ?',
+    ];
+    final whereArgs = <Object?>[familyRoomId, circleRoomId, driverUserId];
+
+    if (grantRoomId != null && grantRoomId.isNotEmpty) {
+      whereClauses.add("(grant_room_id = '' OR grant_room_id = ?)");
+      whereArgs.add(grantRoomId);
+    }
+    if (senderId != null && senderId.isNotEmpty) {
+      whereClauses.add("(sender_id = '' OR sender_id = ?)");
+      whereArgs.add(senderId);
+    }
+
     await db.delete(
       'consented_pii_cache',
-      where: 'family_room_id = ? AND circle_room_id = ? AND driver_user_id = ?',
-      whereArgs: [familyRoomId, circleRoomId, driverUserId],
+      where: whereClauses.join(' AND '),
+      whereArgs: whereArgs,
     );
     notifyListeners();
   }
 
-  Future<void> replaceConsentedPiiForGrant({
+  Future<bool> replaceConsentedPiiForGrant({
     required String familyRoomId,
     required String circleRoomId,
     required String driverUserId,
+    String? grantRoomId,
+    String? senderId,
     required List<ConsentedPiiRecord> records,
   }) async {
     for (final record in records) {
@@ -587,22 +622,63 @@ class DatabaseService extends ChangeNotifier {
       }
     }
 
+    final cleanGrantRoomId = grantRoomId?.trim() ?? '';
+    final cleanSenderId = senderId?.trim() ?? '';
+    var applied = false;
+
     await db.transaction((txn) async {
+      final existingRows = await txn.query(
+        'consented_pii_cache',
+        where:
+            'family_room_id = ? AND circle_room_id = ? AND driver_user_id = ?',
+        whereArgs: [familyRoomId, circleRoomId, driverUserId],
+      );
+
+      final hasForeignOwner = cleanGrantRoomId.isNotEmpty &&
+          cleanSenderId.isNotEmpty &&
+          existingRows.any((row) {
+            final existingRoom = row['grant_room_id'] as String? ?? '';
+            final existingSender = row['sender_id'] as String? ?? '';
+            return existingRoom.isNotEmpty &&
+                existingRoom != cleanGrantRoomId &&
+                existingSender.isNotEmpty &&
+                existingSender != cleanSenderId;
+          });
+      if (hasForeignOwner) {
+        // Never allow a grant room owned by a different room & sender to
+        // overwrite or wipe an existing family's cached PII rows.
+        return;
+      }
+
       await txn.delete(
         'consented_pii_cache',
-        where: 'family_room_id = ? AND circle_room_id = ? AND driver_user_id = ?',
+        where:
+            'family_room_id = ? AND circle_room_id = ? AND driver_user_id = ?',
         whereArgs: [familyRoomId, circleRoomId, driverUserId],
       );
       for (final record in records) {
         if (record.grantedFields.isEmpty) continue;
+        final row = record.toMap();
+        if (cleanGrantRoomId.isNotEmpty &&
+            (row['grant_room_id'] as String? ?? '').isEmpty) {
+          row['grant_room_id'] = cleanGrantRoomId;
+        }
+        if (cleanSenderId.isNotEmpty &&
+            (row['sender_id'] as String? ?? '').isEmpty) {
+          row['sender_id'] = cleanSenderId;
+        }
         await txn.insert(
           'consented_pii_cache',
-          record.toMap(),
+          row,
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
+      applied = true;
     });
-    notifyListeners();
+    if (applied) {
+      notifyListeners();
+    }
+    return applied;
   }
 
   // --- Pending Events CRUD (Active Drive Dead-Zone Queueing) ---

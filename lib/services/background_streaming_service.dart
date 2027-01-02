@@ -32,6 +32,11 @@ class BackgroundStreamingService extends ChangeNotifier {
     super.dispose();
   }
 
+  /// Stops active background streaming and clears route state across logout.
+  void resetSession() {
+    unawaited(stopBackgroundLocationStreaming());
+  }
+
   void _notifyIfAlive() {
     if (!_disposed) {
       notifyListeners();
@@ -80,8 +85,18 @@ class BackgroundStreamingService extends ChangeNotifier {
         if (_disposed ||
             !_isBackgroundStreamingActive ||
             activeRoom == null ||
-            activeSchedule == null) {
+            activeSchedule == null ||
+            !activeRouteRoomService.isRouteActive(activeRoom)) {
           timer.cancel();
+          if (identical(_streamingTimer, timer)) {
+            _streamingTimer = null;
+          }
+          if (!_disposed && _isBackgroundStreamingActive) {
+            _isBackgroundStreamingActive = false;
+            _activeScheduleId = null;
+            _activeRouteRoomId = null;
+            _notifyIfAlive();
+          }
           return;
         }
 

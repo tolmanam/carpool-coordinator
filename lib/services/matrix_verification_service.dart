@@ -22,8 +22,10 @@ class MatrixVerificationService extends ChangeNotifier {
   StreamSubscription<SasVerificationSession>? _incomingSubscription;
   StreamSubscription<SasVerificationSession>? _updatesSubscription;
 
-  bool get isCurrentDeviceVerified => gateway.isCurrentDeviceVerified;
-  bool get isKeyBackupEnabled => gateway.isKeyBackupEnabled;
+  bool get isCurrentDeviceVerified =>
+      gateway.isLoggedIn && gateway.isCurrentDeviceVerified;
+  bool get isKeyBackupEnabled =>
+      gateway.isLoggedIn && gateway.isKeyBackupEnabled;
 
   /// Unmodifiable list of known devices whose `verificationStatus` is derived
   /// strictly from SDK `verified` / `blocked` flags.
@@ -66,6 +68,13 @@ class MatrixVerificationService extends ChangeNotifier {
     _incomingSubscription = null;
     _updatesSubscription = null;
     super.dispose();
+  }
+
+  /// Clears cached device list and active verification state across logout.
+  void resetSession() {
+    _devices = const [];
+    _activeVerification = null;
+    _notifyIfAlive();
   }
 
   Future<void> refreshDevices() async {

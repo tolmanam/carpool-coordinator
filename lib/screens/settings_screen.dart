@@ -50,6 +50,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   StreamSubscription<SasVerificationSession>? _incomingVerificationSub;
   String? _openVerificationDialogSessionId;
+  CarpoolMatrixService? _carpoolService;
+  Timer? _carpoolRefreshDebounce;
+  String? _loadedFamilyRoomId;
 
   @override
   void initState() {
@@ -63,7 +66,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+    if (!identical(_carpoolService, carpool)) {
+      _carpoolService?.removeListener(_onCarpoolChanged);
+      _carpoolService = carpool;
+      _carpoolService?.addListener(_onCarpoolChanged);
+    }
+  }
+
+  void _onCarpoolChanged() {
+    _carpoolRefreshDebounce?.cancel();
+    _carpoolRefreshDebounce = Timer(const Duration(milliseconds: 150), () {
+      if (!mounted) return;
+      unawaited(
+        _loadSettings(fromSync: true).catchError((Object e) {
+          debugPrint('SettingsScreen sync refresh failed: $e');
+        }),
+      );
+    });
+  }
+
+  @override
   void dispose() {
+    _carpoolRefreshDebounce?.cancel();
+    _carpoolService?.removeListener(_onCarpoolChanged);
     _incomingVerificationSub?.cancel();
     _familyNameController.dispose();
     _familyAddressController.dispose();
@@ -76,6 +104,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _memberLicenseController.dispose();
     _memberMaxDetourController.dispose();
     super.dispose();
+  }
+
+  void _showErrorSnackBar(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
   }
 
   void _subscribeIncomingVerifications() {
@@ -101,7 +136,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Future<void> _loadSettings() async {
+  Future<void> _loadSettings({bool fromSync = false}) async {
     final db = Provider.of<DatabaseService>(context, listen: false);
     final session = Provider.of<MatrixSessionService>(context, listen: false);
     final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
@@ -119,18 +154,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
       }
     }
 
+    final familyChanged = familyRoomId != _loadedFamilyRoomId;
     _familyRoomId = familyRoomId;
+    _loadedFamilyRoomId = familyRoomId;
     _familySpaceId = carpool.activeFamilySpaceId;
 
-    if (family != null) {
-      _familyNameController.text = family.familyName;
-      _familyAddressController.text = family.addressText;
-    } else {
-      final shortName = session.userId.isNotEmpty
-          ? session.userId.replaceAll('@', '').split(':').first
-          : 'My';
-      _familyNameController.text = 'The $shortName Family';
-      _familyAddressController.text = '';
+    if (!fromSync || familyChanged) {
+      if (family != null) {
+        _familyNameController.text = family.familyName;
+        _familyAddressController.text = family.addressText;
+      } else {
+        final shortName = session.userId.isNotEmpty
+            ? session.userId.replaceAll('@', '').split(':').first
+            : 'My';
+        _familyNameController.text = 'The $shortName Family';
+        _familyAddressController.text = '';
+      }
     }
 
     final sound = await db.getSetting('notification_sound');
@@ -457,8 +496,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                     ],
                     selected: {session.themeMode == 'dark' ? 'dark' : 'light'},
-                    onSelectionChanged: (val) {
-                      session.saveUserPreferences(themeMode: val.first);
+                    onSelectionChanged: (val) async {
+                      try {
+                        await session.saveUserPreferences(themeMode: val.first);
+                      } catch (e) {
+                        _showErrorSnackBar('Failed to save theme: $e');
+                      }
                     },
                   ),
                   const SizedBox(height: 16),
@@ -477,9 +520,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ? session.notificationSound
                           : _notificationSound,
                     },
-                    onSelectionChanged: (val) {
+                    onSelectionChanged: (val) async {
                       setState(() => _notificationSound = val.first);
-                      session.saveUserPreferences(notificationSound: val.first);
+                      try {
+                        await session.saveUserPreferences(
+                          notificationSound: val.first,
+                        );
+                      } catch (e) {
+                        _showErrorSnackBar(
+                          'Failed to save notification sound: $e',
+                        );
+                      }
                     },
                   ),
                   const SizedBox(height: 6),
@@ -636,7 +687,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                       IconButton(
                         icon: const Icon(Icons.refresh, size: 20),
-                        onPressed: () => verification.refreshDevices(),
+                        onPressed: () async {
+                          try {
+                            await verification.refreshDevices();
+                          } catch (e) {
+                            _showErrorSnackBar('Failed to refresh devices: $e');
+                          }
+                        },
                         tooltip: 'Refresh Device List',
                       ),
                     ],
@@ -783,15 +840,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     );
                                     break;
                                   case 'block':
-                                    verification.blockDevice(
-                                      device.deviceId,
-                                      true,
+                                    unawaited(
+                                      verification
+                                          .blockDevice(device.deviceId, true)
+                                          .catchError((Object e) {
+                                        _showErrorSnackBar(
+                                          'Failed to block device: $e',
+                                        );
+                                      }),
                                     );
                                     break;
                                   case 'unblock':
-                                    verification.blockDevice(
-                                      device.deviceId,
-                                      false,
+                                    unawaited(
+                                      verification
+                                          .blockDevice(device.deviceId, false)
+                                          .catchError((Object e) {
+                                        _showErrorSnackBar(
+                                          'Failed to unblock device: $e',
+                                        );
+                                      }),
                                     );
                                     break;
                                   case 'delete':
@@ -1105,14 +1172,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               context,
                               listen: false,
                             );
-                            await db.deleteFamilyMember(m.memberId);
-                            final fam = await db.getFamily(m.familyRoomId);
-                            if (fam != null) {
-                              final remaining =
-                                  await db.getFamilyMembers(m.familyRoomId);
-                              await carpool.saveFamilyProfile(fam, remaining);
+                            try {
+                              await db.deleteFamilyMember(m.memberId);
+                              final fam = await db.getFamily(m.familyRoomId);
+                              if (fam != null) {
+                                final remaining =
+                                    await db.getFamilyMembers(m.familyRoomId);
+                                await carpool.saveFamilyProfile(fam, remaining);
+                              }
+                              await _loadFamilyMembers();
+                            } catch (e) {
+                              _showErrorSnackBar(
+                                'Failed to remove family member: $e',
+                              );
                             }
-                            await _loadFamilyMembers();
                           },
                         ),
                       ),
@@ -1392,38 +1465,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     MatrixVerificationService verification,
     MatrixDevice device,
   ) async {
-    final controller = TextEditingController(text: device.displayName);
-    await showDialog(
+    await showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Rename Device Session'),
-        content: TextField(
-          controller: controller,
-          decoration: const InputDecoration(
-            labelText: 'Device Display Name',
-            border: OutlineInputBorder(),
-          ),
-          autofocus: true,
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              final newName = controller.text.trim();
-              if (newName.isNotEmpty) {
-                await verification.renameDevice(device.deviceId, newName);
-              }
-              if (ctx.mounted) Navigator.pop(ctx);
-            },
-            child: const Text('Save'),
-          ),
-        ],
+      builder: (_) => _RenameDeviceDialog(
+        verification: verification,
+        device: device,
       ),
     );
-    controller.dispose();
   }
 
   void _showLogoutConfirmationDialog(MatrixSessionService session) {
@@ -1448,7 +1496,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             onPressed: () async {
               Navigator.of(dialogCtx).pop();
-              await session.logout();
+              try {
+                await session.logout();
+              } catch (e) {
+                _showErrorSnackBar('Logout warning: $e');
+              }
             },
             child: const Text('Logout & Clear'),
           ),
@@ -1483,7 +1535,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             onPressed: () async {
               Navigator.of(dialogCtx).pop();
-              await verification.deleteDevice(device.deviceId);
+              try {
+                await verification.deleteDevice(device.deviceId);
+              } catch (e) {
+                _showErrorSnackBar('Failed to remove device: $e');
+              }
             },
             child: const Text('Confirm'),
           ),
@@ -1681,6 +1737,12 @@ class _SasVerificationDialogState extends State<_SasVerificationDialog> {
     setState(() => _isBusy = true);
     try {
       await widget.verificationService.cancelVerification(_session);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to cancel verification: $e')),
+        );
+      }
     } finally {
       if (mounted) Navigator.of(context).pop();
     }
@@ -1831,6 +1893,82 @@ class _SasVerificationDialogState extends State<_SasVerificationDialog> {
             onPressed: _isBusy ? null : _cancel,
             child: const Text('Cancel'),
           ),
+      ],
+    );
+  }
+}
+
+class _RenameDeviceDialog extends StatefulWidget {
+  final MatrixVerificationService verification;
+  final MatrixDevice device;
+
+  const _RenameDeviceDialog({
+    required this.verification,
+    required this.device,
+  });
+
+  @override
+  State<_RenameDeviceDialog> createState() => _RenameDeviceDialogState();
+}
+
+class _RenameDeviceDialogState extends State<_RenameDeviceDialog> {
+  late final TextEditingController _controller;
+  bool _isSaving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.device.displayName);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    final newName = _controller.text.trim();
+    if (newName.isEmpty) {
+      Navigator.pop(context);
+      return;
+    }
+
+    setState(() => _isSaving = true);
+    try {
+      await widget.verification.renameDevice(widget.device.deviceId, newName);
+      if (mounted) Navigator.pop(context);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isSaving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to rename device: $e')),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Rename Device Session'),
+      content: TextField(
+        controller: _controller,
+        decoration: const InputDecoration(
+          labelText: 'Device Display Name',
+          border: OutlineInputBorder(),
+        ),
+        autofocus: true,
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isSaving ? null : () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: _isSaving ? null : _save,
+          child: const Text('Save'),
+        ),
       ],
     );
   }

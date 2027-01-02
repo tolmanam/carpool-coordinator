@@ -412,6 +412,61 @@ void main() {
       await dbService.deleteConsentedPiiForCircle(circleRoomId);
       expect(await dbService.getConsentedPiiForCircle(circleRoomId), isEmpty);
       expect(await dbService.getConsentedPiiForCircle(otherCircleRoomId), hasLength(1));
+
+      // Ownership guard: a foreign (grantRoomId, senderId) cannot overwrite or delete existing rows
+      await dbService.replaceConsentedPiiForGrant(
+        familyRoomId: familyRoomId,
+        circleRoomId: circleRoomId,
+        driverUserId: driverUserId,
+        grantRoomId: '!victim_grant:matrix.org',
+        senderId: '@victim:matrix.org',
+        records: [
+          ConsentedPiiRecord(
+            familyRoomId: familyRoomId,
+            circleRoomId: circleRoomId,
+            memberId: 'child_a',
+            driverUserId: driverUserId,
+            grantedFields: {PiiField.addressCoords},
+            addressText: '123 Maple St',
+            updatedAt: 100,
+          ),
+        ],
+      );
+      final rejected = await dbService.replaceConsentedPiiForGrant(
+        familyRoomId: familyRoomId,
+        circleRoomId: circleRoomId,
+        driverUserId: driverUserId,
+        grantRoomId: '!evil_grant:matrix.org',
+        senderId: '@mallory:matrix.org',
+        records: [
+          ConsentedPiiRecord(
+            familyRoomId: familyRoomId,
+            circleRoomId: circleRoomId,
+            memberId: 'child_a',
+            driverUserId: driverUserId,
+            grantedFields: {PiiField.addressCoords},
+            addressText: 'POISONED',
+            updatedAt: 9999,
+          ),
+        ],
+      );
+      expect(rejected, isFalse);
+      await dbService.deleteConsentedPiiForGrant(
+        familyRoomId: familyRoomId,
+        circleRoomId: circleRoomId,
+        driverUserId: driverUserId,
+        grantRoomId: '!evil_grant:matrix.org',
+        senderId: '@mallory:matrix.org',
+      );
+      final preserved = await dbService.getConsentedPii(
+        circleRoomId: circleRoomId,
+        memberId: 'child_a',
+        driverUserId: driverUserId,
+      );
+      expect(preserved, isNotNull);
+      expect(preserved!.addressText, equals('123 Maple St'));
+      expect(preserved.grantRoomId, equals('!victim_grant:matrix.org'));
+      expect(preserved.senderId, equals('@victim:matrix.org'));
     });
 
     test('cached_pending_events stores and returns room_id alongside schedule_id', () async {

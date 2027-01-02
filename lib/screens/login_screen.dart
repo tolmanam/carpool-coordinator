@@ -153,7 +153,11 @@ class _LoginScreenState extends State<LoginScreen> {
         }
         setState(() => _homeserverFlowStatus = status);
       } catch (_) {
-        if (!mounted) return;
+        if (!mounted ||
+            !_isCustomHomeserver ||
+            _homeserverController.text.trim() != hsUrl) {
+          return;
+        }
         setState(() => _homeserverFlowStatus = 'Server unreachable');
       }
     });

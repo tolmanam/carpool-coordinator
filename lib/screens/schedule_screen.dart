@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
@@ -44,11 +46,51 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   final Set<String> _knownScheduleIds = {};
   final Set<String> _knownMemberIds = {};
 
+  CarpoolMatrixService? _carpoolService;
+  Timer? _carpoolRefreshDebounce;
+
   @override
   void initState() {
     super.initState();
     _showFilterPane = widget.initialShowFilters;
     _loadData();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+    if (!identical(_carpoolService, carpool)) {
+      _carpoolService?.removeListener(_onCarpoolChanged);
+      _carpoolService = carpool;
+      _carpoolService?.addListener(_onCarpoolChanged);
+    }
+  }
+
+  void _onCarpoolChanged() {
+    _carpoolRefreshDebounce?.cancel();
+    _carpoolRefreshDebounce = Timer(const Duration(milliseconds: 150), () {
+      if (!mounted) return;
+      unawaited(
+        _loadData().catchError((Object e) {
+          debugPrint('ScheduleScreen sync refresh failed: $e');
+        }),
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    _carpoolRefreshDebounce?.cancel();
+    _carpoolService?.removeListener(_onCarpoolChanged);
+    super.dispose();
+  }
+
+  void _showErrorSnackBar(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
   }
 
   Future<void> _loadData() async {
@@ -234,113 +276,23 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
 
   void _handleSendAnnouncementDialog() {
     if (_schedules.isEmpty) return;
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
 
-    final titleController = TextEditingController();
-    final messageController = TextEditingController();
-    String targetScheduleId = _schedules.first.scheduleId;
-    bool isUrgent = false;
-
-    showDialog(
+    showDialog<bool>(
       context: context,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            return AlertDialog(
-              title: const Text('Broadcast Schedule Announcement'),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (_schedules.length > 1) ...[
-                    DropdownButtonFormField<String>(
-                      initialValue: targetScheduleId,
-                      decoration: const InputDecoration(
-                        labelText: 'Activity / Schedule',
-                        border: OutlineInputBorder(),
-                      ),
-                      items: _schedules
-                          .map(
-                            (s) => DropdownMenuItem(
-                              value: s.scheduleId,
-                              child: Text(s.title),
-                            ),
-                          )
-                          .toList(),
-                      onChanged: (v) {
-                        if (v != null) {
-                          setDialogState(() => targetScheduleId = v);
-                        }
-                      },
-                    ),
-                    const SizedBox(height: 12),
-                  ],
-                  TextField(
-                    controller: titleController,
-                    decoration: const InputDecoration(
-                      labelText: 'Announcement Title',
-                      border: OutlineInputBorder(),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: messageController,
-                    maxLines: 3,
-                    decoration: const InputDecoration(
-                      labelText: 'Message Body',
-                      border: OutlineInputBorder(),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  CheckboxListTile(
-                    title: const Text('Urgent Alert / Cancellation'),
-                    subtitle: const Text(
-                      'Dispatches high-priority org.carpool.urgent_alert event',
-                    ),
-                    value: isUrgent,
-                    onChanged: (v) {
-                      if (v != null) setDialogState(() => isUrgent = v);
-                    },
-                  ),
-                ],
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  child: const Text('Cancel'),
-                ),
-                ElevatedButton(
-                  onPressed: () async {
-                    final title = titleController.text.trim();
-                    final msg = messageController.text.trim();
-                    if (title.isNotEmpty && msg.isNotEmpty) {
-                      final carpool = Provider.of<CarpoolMatrixService>(
-                        context,
-                        listen: false,
-                      );
-                      final circleRoomId =
-                          _resolveCircleRoomId(targetScheduleId);
-                      await carpool.sendScheduleAnnouncement(
-                        circleRoomId: circleRoomId,
-                        scheduleId: targetScheduleId,
-                        title: title,
-                        message: msg,
-                        isUrgent: isUrgent,
-                      );
-                      if (ctx.mounted) {
-                        Navigator.pop(ctx);
-                        await _loadData();
-                      }
-                    }
-                  },
-                  child: const Text('Broadcast Announcement'),
-                ),
-              ],
-            );
-          },
+      builder: (_) => _AnnouncementDialog(
+        schedules: _schedules,
+        resolveCircleRoomId: _resolveCircleRoomId,
+        carpool: carpool,
+      ),
+    ).then((sent) {
+      if (sent == true && mounted) {
+        unawaited(
+          _loadData().catchError((Object e) {
+            _showErrorSnackBar('Failed to refresh schedule: $e');
+          }),
         );
-      },
-    ).whenComplete(() {
-      titleController.dispose();
-      messageController.dispose();
+      }
     });
   }
 
@@ -571,22 +523,31 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       }
 
       final status = driverSignup != null ? 'claimed' : 'requested';
-      await carpool.sendSignup(
-        circleRoomId: circleRoomId,
-        scheduleId: event.scheduleId,
-        memberId: childMember.memberId,
-        role: 'rider',
-        status: status,
-        eventTimestamp: event.startTime,
-        equipmentTags: equipmentTags,
-        boosterCount: boosterCount,
-        claimedByDriverId: driverSignup?.memberId ?? '',
-        handoffPinRequired: reqPin,
-        handoffPin: handoffPin,
-      );
+      try {
+        await carpool.sendSignup(
+          circleRoomId: circleRoomId,
+          scheduleId: event.scheduleId,
+          memberId: childMember.memberId,
+          role: 'rider',
+          status: status,
+          eventTimestamp: event.startTime,
+          equipmentTags: equipmentTags,
+          boosterCount: boosterCount,
+          claimedByDriverId: driverSignup?.memberId ?? '',
+          handoffPinRequired: reqPin,
+          handoffPin: handoffPin,
+        );
+      } catch (e) {
+        _showErrorSnackBar('Failed to update ride signup: $e');
+        return;
+      }
     }
 
-    await _loadData();
+    try {
+      await _loadData();
+    } catch (e) {
+      _showErrorSnackBar('Failed to refresh schedule: $e');
+    }
   }
 
   Future<void> _claimRideForPassenger(
@@ -753,14 +714,18 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       if (confirm != true) return;
     }
 
-    await carpool.claimPassengerRide(
-      circleRoomId: circleRoomId,
-      scheduleId: event.scheduleId,
-      eventTimestamp: event.startTime,
-      passengerMemberId: passengerSignup.memberId,
-      driverMemberId: parentMember.memberId,
-    );
-    await _loadData();
+    try {
+      await carpool.claimPassengerRide(
+        circleRoomId: circleRoomId,
+        scheduleId: event.scheduleId,
+        eventTimestamp: event.startTime,
+        passengerMemberId: passengerSignup.memberId,
+        driverMemberId: parentMember.memberId,
+      );
+      await _loadData();
+    } catch (e) {
+      _showErrorSnackBar('Failed to claim ride: $e');
+    }
   }
 
   Future<void> _toggleDrive(LocalIcalEvent event) async {
@@ -866,18 +831,27 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       }
 
       final circleRoomId = _resolveCircleRoomId(event.scheduleId);
-      await carpool.sendSignup(
-        circleRoomId: circleRoomId,
-        scheduleId: event.scheduleId,
-        memberId: parentMember.memberId,
-        role: 'driver',
-        status: 'scheduled',
-        eventTimestamp: event.startTime,
-        seatCapacity: selectedCapacity,
-      );
+      try {
+        await carpool.sendSignup(
+          circleRoomId: circleRoomId,
+          scheduleId: event.scheduleId,
+          memberId: parentMember.memberId,
+          role: 'driver',
+          status: 'scheduled',
+          eventTimestamp: event.startTime,
+          seatCapacity: selectedCapacity,
+        );
+      } catch (e) {
+        _showErrorSnackBar('Failed to update driver signup: $e');
+        return;
+      }
     }
 
-    await _loadData();
+    try {
+      await _loadData();
+    } catch (e) {
+      _showErrorSnackBar('Failed to refresh schedule: $e');
+    }
   }
 
   Widget _buildFilterPane(ThemeData theme) {
@@ -1676,6 +1650,142 @@ class _RideDetailsDialogState extends State<_RideDetailsDialog> {
             });
           },
           child: const Text('Confirm Ride Request'),
+        ),
+      ],
+    );
+  }
+}
+
+class _AnnouncementDialog extends StatefulWidget {
+  final List<Schedule> schedules;
+  final String Function(String scheduleId) resolveCircleRoomId;
+  final CarpoolMatrixService carpool;
+
+  const _AnnouncementDialog({
+    required this.schedules,
+    required this.resolveCircleRoomId,
+    required this.carpool,
+  });
+
+  @override
+  State<_AnnouncementDialog> createState() => _AnnouncementDialogState();
+}
+
+class _AnnouncementDialogState extends State<_AnnouncementDialog> {
+  final _titleController = TextEditingController();
+  final _messageController = TextEditingController();
+  late String _targetScheduleId;
+  bool _isUrgent = false;
+  bool _isSending = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _targetScheduleId = widget.schedules.first.scheduleId;
+  }
+
+  @override
+  void dispose() {
+    _titleController.dispose();
+    _messageController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final title = _titleController.text.trim();
+    final msg = _messageController.text.trim();
+    if (title.isEmpty || msg.isEmpty) return;
+
+    setState(() => _isSending = true);
+    try {
+      final circleRoomId = widget.resolveCircleRoomId(_targetScheduleId);
+      await widget.carpool.sendScheduleAnnouncement(
+        circleRoomId: circleRoomId,
+        scheduleId: _targetScheduleId,
+        title: title,
+        message: msg,
+        isUrgent: _isUrgent,
+      );
+      if (mounted) {
+        Navigator.pop(context, true);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isSending = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to broadcast announcement: $e')),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Broadcast Schedule Announcement'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (widget.schedules.length > 1) ...[
+            DropdownButtonFormField<String>(
+              initialValue: _targetScheduleId,
+              decoration: const InputDecoration(
+                labelText: 'Activity / Schedule',
+                border: OutlineInputBorder(),
+              ),
+              items: widget.schedules
+                  .map(
+                    (s) => DropdownMenuItem(
+                      value: s.scheduleId,
+                      child: Text(s.title),
+                    ),
+                  )
+                  .toList(),
+              onChanged: (v) {
+                if (v != null) {
+                  setState(() => _targetScheduleId = v);
+                }
+              },
+            ),
+            const SizedBox(height: 12),
+          ],
+          TextField(
+            controller: _titleController,
+            decoration: const InputDecoration(
+              labelText: 'Announcement Title',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _messageController,
+            maxLines: 3,
+            decoration: const InputDecoration(
+              labelText: 'Message Body',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          CheckboxListTile(
+            title: const Text('Urgent Alert / Cancellation'),
+            subtitle: const Text(
+              'Dispatches high-priority org.carpool.urgent_alert event',
+            ),
+            value: _isUrgent,
+            onChanged: (v) {
+              if (v != null) setState(() => _isUrgent = v);
+            },
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isSending ? null : () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: _isSending ? null : _submit,
+          child: const Text('Broadcast Announcement'),
         ),
       ],
     );

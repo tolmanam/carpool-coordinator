@@ -42,6 +42,7 @@ class _ActiveRouteScreenState extends State<ActiveRouteScreen> {
   // --- Route data ---
   Schedule? _schedule;
   String _resolvedCircleRoomId = '';
+  String _driverMemberId = '';
   String? _driverFamilyRoomId;
   List<RouteWaypoint> _waypoints = [];
   List<Signup> _riderSignups = [];
@@ -239,6 +240,7 @@ class _ActiveRouteScreenState extends State<ActiveRouteScreen> {
           _loadError = loadError;
           _schedule = schedule;
           _resolvedCircleRoomId = resolvedCircleRoomId;
+          _driverMemberId = driverMemberId;
           _driverFamilyRoomId = driverFamilyRoomId;
           _waypoints = waypoints;
           _riderSignups = riderSignups;
@@ -517,12 +519,22 @@ class _ActiveRouteScreenState extends State<ActiveRouteScreen> {
   }
 
   List<String> _ridingParentUserIds(String selfUserId) {
+    if (_driverMemberId.isEmpty) return const [];
     final parentIds = <String>{};
     for (final signup in _riderSignups) {
+      if (signup.claimedByDriverId != _driverMemberId ||
+          signup.status == 'requested') {
+        continue;
+      }
       final member = _memberById[signup.memberId];
       final isOwnRider = _isOwnFamilyMember(member) ||
           (signup.ownerUserId.isNotEmpty && signup.ownerUserId == selfUserId);
       if (isOwnRider) continue;
+      final consented = _consentedPiiByMemberId[signup.memberId];
+      if (consented == null ||
+          !consented.grantedFields.contains(PiiField.addressCoords)) {
+        continue;
+      }
       final candidate = signup.ownerUserId.isNotEmpty
           ? signup.ownerUserId
           : (member?.memberMatrixId.isNotEmpty == true
@@ -553,12 +565,23 @@ class _ActiveRouteScreenState extends State<ActiveRouteScreen> {
           eventTimestamp: widget.eventTimestamp,
           ridingParentUserIds: _ridingParentUserIds(session.userId),
         );
-        await streaming.startBackgroundLocationStreaming(
-          routeRoomId: routeRoomId,
-          scheduleId: widget.scheduleId,
-          initialLat: _driverHome?.latitude ?? 0.0,
-          initialLng: _driverHome?.longitude ?? 0.0,
-        );
+        try {
+          await streaming.startBackgroundLocationStreaming(
+            routeRoomId: routeRoomId,
+            scheduleId: widget.scheduleId,
+            initialLat: _driverHome?.latitude ?? 0.0,
+            initialLng: _driverHome?.longitude ?? 0.0,
+          );
+        } catch (_) {
+          try {
+            await routeService.completeRoute(routeRoomId);
+          } catch (cleanupError) {
+            debugPrint(
+              'Failed to clean up route room $routeRoomId: $cleanupError',
+            );
+          }
+          rethrow;
+        }
       } else {
         await streaming.stopBackgroundLocationStreaming(completeRoute: true);
       }

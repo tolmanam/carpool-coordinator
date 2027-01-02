@@ -214,6 +214,16 @@ class CarpoolMatrixService extends ChangeNotifier {
     super.dispose();
   }
 
+  /// Clears active family selection and room-type/space caches across logout.
+  void resetSession() {
+    _activeFamilySpaceId = null;
+    _activeFamilyRoomId = null;
+    _knownSpaceIds.clear();
+    _knownRoomTypes.clear();
+    _circleDriversCache.clear();
+    _notifyIfAlive();
+  }
+
   String _nextUniqueId(String prefix, {String suffix = ''}) {
     final ts = DateTime.now().microsecondsSinceEpoch;
     final seq = _idSequence++;
@@ -289,7 +299,10 @@ class CarpoolMatrixService extends ChangeNotifier {
         break;
       }
     }
-    familyRoomId ??= candidateRooms.firstOrNull?.roomId;
+    if (familyRoomId == null && candidateRooms.isNotEmpty) {
+      familyRoomId = candidateRooms.first.roomId;
+      await gateway.setSpaceChild(spaceId, familyRoomId, suggested: true);
+    }
 
     if (familyRoomId == null) {
       familyRoomId = await gateway.createRoom(
@@ -310,7 +323,7 @@ class CarpoolMatrixService extends ChangeNotifier {
     if (family == null) {
       final timeline = await gateway.readTimelineEvents(
         familyRoomId,
-        limit: 50,
+        limit: 200,
         eventTypes: const [carpoolFamilyProfileEventType],
       );
       for (final event in timeline.reversed) {
@@ -638,15 +651,17 @@ class CarpoolMatrixService extends ChangeNotifier {
   ) {
     final cleanRoomId = Uri.encodeComponent(roomId);
     final joinLink = 'https://matrix.to/#/$cleanRoomId';
-    final subject = Uri.encodeComponent(
-      'Join $circleTitle on Carpool Coordinator',
-    );
-    final body = Uri.encodeComponent(
-      'You have been invited to join the Carpool Coordinator circle "$circleTitle".\n\n'
-      'Click the link below to join the encrypted Matrix room:\n$joinLink\n\n'
-      'Homeserver: ${gateway.homeserver}',
-    );
-    return 'mailto:$recipientEmail?subject=$subject&body=$body';
+    return Uri(
+      scheme: 'mailto',
+      path: recipientEmail.trim(),
+      queryParameters: {
+        'subject': 'Join $circleTitle on Carpool Coordinator',
+        'body':
+            'You have been invited to join the Carpool Coordinator circle "$circleTitle".\n\n'
+            'Click the link below to join the encrypted Matrix room:\n$joinLink\n\n'
+            'Homeserver: ${gateway.homeserver}',
+      },
+    ).toString();
   }
 
   // --- iCal Sync ---
@@ -713,7 +728,7 @@ class CarpoolMatrixService extends ChangeNotifier {
     final powerLevel = gateway.userId.isEmpty
         ? 0
         : await gateway.getPowerLevel(orgSpaceId, gateway.userId);
-    if (powerLevel >= 50) {
+    if (powerLevel >= 50 && events.isNotEmpty) {
       await gateway.setRoomState(
         orgSpaceId,
         carpoolSchedulesEventType,
@@ -970,7 +985,7 @@ class CarpoolMatrixService extends ChangeNotifier {
       eventTimestamp: eventTimestamp,
       fromDriverId: fromDriverId,
       toDriverId: toDriverId,
-      passengerMemberIds: passengerMemberIds,
+      passengerMemberIds: targetPassengerIds,
     );
     _notifyIfAlive();
   }
@@ -1489,6 +1504,36 @@ class CarpoolMatrixService extends ChangeNotifier {
                 content['is_urgent'] == true,
             timestamp:
                 (content['timestamp'] as num?)?.toInt() ?? event.timestampMs,
+          ),
+        );
+        _notifyIfAlive();
+
+      case carpoolAlertEventType:
+        if (!_matchesRoomId(content, event.roomId)) return;
+        final message = content['message'] as String? ?? '';
+        if (message.isEmpty) return;
+        final alertType = content['alert_type'] as String? ?? 'alert';
+        final rawTitle = content['title'] as String? ?? '';
+        final title = rawTitle.isNotEmpty
+            ? rawTitle
+            : (alertType == 'delay_10m'
+                ? 'Driver Delay Alert (10m)'
+                : 'Active Drive Alert');
+        final circleRoomId = event.roomId;
+        final scheduleId = content['schedule_id'] as String? ?? circleRoomId;
+        await dbService.insertAnnouncement(
+          Announcement(
+            id: event.eventId.isNotEmpty
+                ? event.eventId
+                : _nextUniqueId('alert_'),
+            scheduleId: scheduleId,
+            circleRoomId: circleRoomId,
+            title: title,
+            message: message,
+            isUrgent: true,
+            timestamp: (content['event_timestamp'] as num?)?.toInt() ??
+                (content['timestamp'] as num?)?.toInt() ??
+                event.timestampMs,
           ),
         );
         _notifyIfAlive();

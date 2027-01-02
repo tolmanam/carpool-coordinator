@@ -330,6 +330,123 @@ void main() {
       await env.streaming.stopBackgroundLocationStreaming();
     });
 
+    testWidgets('Start Drive excludes unclaimed requested riders and riders lacking addressCoords consent', (tester) async {
+      final env = await _buildEnv(includeRiders: false);
+      env.gateway.addUserDevice('@confirmed:matrix.org', 'DEV1', verified: true);
+      env.gateway.addUserDevice('@requested:matrix.org', 'DEV2', verified: true);
+      env.gateway.addUserDevice('@noconsent:matrix.org', 'DEV3', verified: true);
+
+      // Confirmed + addressCoords consented rider -> MUST be invited.
+      await env.db.insertSignup(Signup(
+        id: 's_confirmed',
+        scheduleId: 'sched_test',
+        circleRoomId: env.circleRoomId,
+        eventTimestamp: 1700000000000,
+        memberId: 'kid_confirmed',
+        ownerUserId: '@confirmed:matrix.org',
+        role: 'rider',
+        status: 'claimed',
+        claimedByDriverId: 'driver_mem',
+      ));
+      await env.db.upsertConsentedPii(ConsentedPiiRecord(
+        familyRoomId: '!fam_confirmed:matrix.org',
+        circleRoomId: env.circleRoomId,
+        memberId: 'kid_confirmed',
+        driverUserId: '@driver:matrix.org',
+        grantedFields: const {PiiField.addressCoords},
+        addressText: '1 Confirmed Way',
+        latitude: 34.0600,
+        longitude: -118.2500,
+        updatedAt: 100,
+      ));
+
+      // Unclaimed 'requested' rider WITH addressCoords consent -> MUST NOT be invited.
+      await env.db.insertSignup(Signup(
+        id: 's_requested',
+        scheduleId: 'sched_test',
+        circleRoomId: env.circleRoomId,
+        eventTimestamp: 1700000000000,
+        memberId: 'kid_requested',
+        ownerUserId: '@requested:matrix.org',
+        role: 'rider',
+        status: 'requested',
+        claimedByDriverId: '',
+      ));
+      await env.db.upsertConsentedPii(ConsentedPiiRecord(
+        familyRoomId: '!fam_requested:matrix.org',
+        circleRoomId: env.circleRoomId,
+        memberId: 'kid_requested',
+        driverUserId: '@driver:matrix.org',
+        grantedFields: const {PiiField.addressCoords},
+        addressText: '2 Requested Way',
+        latitude: 34.0610,
+        longitude: -118.2510,
+        updatedAt: 100,
+      ));
+
+      // Claimed rider lacking addressCoords (only medicalNotes) -> MUST NOT be invited.
+      await env.db.insertSignup(Signup(
+        id: 's_noconsent',
+        scheduleId: 'sched_test',
+        circleRoomId: env.circleRoomId,
+        eventTimestamp: 1700000000000,
+        memberId: 'kid_noconsent',
+        ownerUserId: '@noconsent:matrix.org',
+        role: 'rider',
+        status: 'claimed',
+        claimedByDriverId: 'driver_mem',
+      ));
+      await env.db.upsertConsentedPii(ConsentedPiiRecord(
+        familyRoomId: '!fam_noconsent:matrix.org',
+        circleRoomId: env.circleRoomId,
+        memberId: 'kid_noconsent',
+        driverUserId: '@driver:matrix.org',
+        grantedFields: const {PiiField.medicalNotes},
+        medicalNotes: 'Asthma',
+        updatedAt: 100,
+      ));
+
+      await tester.pumpWidget(env.wrap());
+      await _pumpScreen(tester);
+
+      await tester.ensureVisible(find.text('Start Drive'));
+      await tester.tap(find.text('Start Drive'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final routeRoomId = env.streaming.activeRouteRoomId;
+      expect(routeRoomId, isNotNull);
+      final invited = await env.gateway.getInvitedMembers(routeRoomId!);
+      expect(invited, equals(['@confirmed:matrix.org']));
+
+      await env.streaming.stopBackgroundLocationStreaming();
+    });
+
+    testWidgets('Start Drive cleans up route room when streaming fails to start', (tester) async {
+      final env = await _buildEnv(includeRiders: true);
+      env.gateway.failNextSend = true;
+      env.gateway.nextSendError = StateError(
+        'Cannot send org.carpool.location: room is not encrypted.',
+      );
+
+      await tester.pumpWidget(env.wrap());
+      await _pumpScreen(tester);
+
+      await tester.ensureVisible(find.text('Start Drive'));
+      await tester.tap(find.text('Start Drive'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(env.streaming.isBackgroundStreamingActive, isFalse);
+      expect(env.routeService.activeRouteRoomIds, isEmpty);
+      final joinedRooms =
+          await env.gateway.listRooms(memberships: const ['join']);
+      expect(
+        joinedRooms.where((r) => r.roomType == carpoolRouteGpsRoomType),
+        isEmpty,
+      );
+    });
+
     testWidgets('shows pending parental consent when external rider lacks consented_pii_cache entry', (tester) async {
       final env = await _buildEnv(includeConsentForRider1: false);
       await tester.pumpWidget(env.wrap());

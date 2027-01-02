@@ -187,5 +187,22 @@ void main() {
       expect((await gateway.readTimelineEvents(routeRoomId)).length, equals(countBeforeStop));
       expect(await gateway.readTimelineEvents(circleRoomId), isEmpty);
     });
+
+    test('Periodic timer cancels itself when route is deactivated externally via completeRoute', () async {
+      await streamingService.startBackgroundLocationStreaming(
+        routeRoomId: routeRoomId,
+        scheduleId: 'schedule_test_101',
+        updateIntervalSeconds: 1,
+        initialLat: 34.05,
+        initialLng: -118.24,
+      );
+      expect(streamingService.isBackgroundStreamingActive, isTrue);
+
+      await routeService.completeRoute(routeRoomId);
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+
+      expect(streamingService.isBackgroundStreamingActive, isFalse);
+      expect(streamingService.activeRouteRoomId, isNull);
+    });
   });
 }

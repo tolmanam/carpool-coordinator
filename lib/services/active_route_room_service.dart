@@ -76,6 +76,13 @@ class ActiveRouteRoomService extends ChangeNotifier {
     super.dispose();
   }
 
+  /// Clears tracked active and completed route rooms across logout.
+  void resetSession() {
+    _activeRouteRooms.clear();
+    _completedRouteRoomIds.clear();
+    _notifyIfAlive();
+  }
+
   void _notifyIfAlive() {
     if (!_disposed) {
       notifyListeners();

@@ -580,8 +580,11 @@ class SdkMatrixGateway implements MatrixGateway {
   @override
   Future<void> logout() async {
     _activeVerifications.clear();
-    await client.logout();
-    _syncStatus = matrix.SyncStatus.waitingForResponse;
+    try {
+      await client.logout();
+    } finally {
+      _syncStatus = matrix.SyncStatus.waitingForResponse;
+    }
   }
 
   // --- Account data ---
@@ -1185,10 +1188,20 @@ class SdkMatrixGateway implements MatrixGateway {
     final currentDid = client.deviceID?.toString();
     final matrix.DeviceKeys? target;
     if (targetDeviceId != null && targetDeviceId.isNotEmpty) {
-      target = devices[targetDeviceId];
+      final candidate = devices[targetDeviceId];
+      if (candidate == null || candidate.blocked) {
+        throw StateError(
+          'Target device $targetDeviceId is unavailable or blocked for SAS verification.',
+        );
+      }
+      target = candidate;
     } else {
       target = devices.values.cast<matrix.DeviceKeys?>().firstWhere(
-            (d) => d != null && d.deviceId != currentDid && !d.blocked,
+            (d) =>
+                d != null &&
+                d.deviceId != currentDid &&
+                !d.verified &&
+                !d.blocked,
             orElse: () => null,
           );
     }
@@ -1251,7 +1264,11 @@ class SdkMatrixGateway implements MatrixGateway {
     if (uid == null) {
       throw StateError('Cannot update device trust while logged out.');
     }
-    final key = client.userDeviceKeys[uid]?.deviceKeys[deviceId];
+    var key = client.userDeviceKeys[uid]?.deviceKeys[deviceId];
+    if (key == null) {
+      await client.updateUserDeviceKeys(additionalUsers: {uid});
+      key = client.userDeviceKeys[uid]?.deviceKeys[deviceId];
+    }
     if (key == null) {
       throw StateError('Unknown device key: $deviceId');
     }

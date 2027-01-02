@@ -11,7 +11,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'support/fake_matrix_gateway.dart';
 
 Future<void> _pumpEventLoop() async {
-  await Future<void>.delayed(const Duration(milliseconds: 30));
+  await Future<void>.delayed(const Duration(milliseconds: 100));
 }
 
 Future<void> _seedFamily({
@@ -2042,6 +2042,217 @@ void main() {
           eventTypes: const [carpoolPiiRevokeEventType],
         );
         expect(revokes, hasLength(1));
+      },
+    );
+
+    test(
+      'rejects cross-room consented_pii_cache poisoning or wipe from outsider or foreign grant room/sender',
+      () async {
+        const outsider = '@outsider:example.org';
+        const malloryInCircle = '@mallory:example.org';
+        gateway.addUserDevice(outsider, 'OUT_DEV', verified: true);
+        gateway.addUserDevice(malloryInCircle, 'MAL_DEV', verified: true);
+        await gateway.joinRoomAs(malloryInCircle, circleRoomId);
+
+        // Victim parent creates a valid grant for child_a.
+        final victimGrant = await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords, PiiField.medicalNotes},
+        );
+        await gateway.joinRoomAs(driver2, victimGrant.grantRoomId);
+        await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords, PiiField.medicalNotes},
+        );
+
+        // Driver ingests victim's grant into consented_pii_cache.
+        final driverDb = await switchToUser(driver2);
+        final driverService = PiiConsentService(
+          gateway: gateway,
+          dbService: driverDb,
+        );
+        driverService.startGrantSyncIngestion();
+        await _pumpEventLoop();
+
+        final initial = await driverDb.getConsentedPiiForCircle(circleRoomId);
+        expect(initial, hasLength(1));
+        expect(initial.single.addressText, '123 Maple St');
+        expect(initial.single.grantRoomId, victimGrant.grantRoomId);
+        expect(initial.single.senderId, parent1);
+
+        // Attack 1: outsider NOT joined to circleRoomId creates a fake grant
+        // room claiming victim's (familyRoomId, circleRoomId, driver2).
+        final outsiderDb = await switchToUser(outsider);
+        final outsiderRoom = await gateway.createRoom(
+          name: 'Outsider Fake Grant',
+          roomType: carpoolPiiGrantRoomType,
+          enableEncryption: true,
+          verifiedDevicesOnly: true,
+          inviteUserIds: [driver2],
+          initialState: {
+            carpoolPiiGrantMetaStateEvent: {
+              'family_room_id': familyRoomId,
+              'circle_room_id': circleRoomId,
+              'driver_user_id': driver2,
+            },
+          },
+        );
+        await gateway.joinRoomAs(driver2, outsiderRoom);
+        await gateway.sendTimelineEvent(
+          outsiderRoom,
+          carpoolPiiGrantEventType,
+          {
+            'grant_room_id': outsiderRoom,
+            'family_room_id': familyRoomId,
+            'circle_room_id': circleRoomId,
+            'driver_user_id': driver2,
+            'updated_at': 999999,
+            'children': {
+              'child_a': {
+                'granted_fields': ['address_coords'],
+                'address_text': 'POISONED BY OUTSIDER',
+              },
+            },
+          },
+          requireVerifiedDevicesOnly: true,
+        );
+        await outsiderDb.db.close();
+
+        // Attack 2: mallory IS joined to circleRoomId, creates a separate grant
+        // room claiming victim's familyRoomId, sends newer grant and later revoke.
+        final malloryDb = await switchToUser(malloryInCircle);
+        final malloryRoom = await gateway.createRoom(
+          name: 'Mallory Fake Grant',
+          roomType: carpoolPiiGrantRoomType,
+          enableEncryption: true,
+          verifiedDevicesOnly: true,
+          inviteUserIds: [driver2],
+          initialState: {
+            carpoolPiiGrantMetaStateEvent: {
+              'family_room_id': familyRoomId,
+              'circle_room_id': circleRoomId,
+              'driver_user_id': driver2,
+            },
+          },
+        );
+        await gateway.joinRoomAs(driver2, malloryRoom);
+        await gateway.sendTimelineEvent(
+          malloryRoom,
+          carpoolPiiGrantEventType,
+          {
+            'grant_room_id': malloryRoom,
+            'family_room_id': familyRoomId,
+            'circle_room_id': circleRoomId,
+            'driver_user_id': driver2,
+            'updated_at': 9999999,
+            'children': {
+              'child_a': {
+                'granted_fields': ['address_coords'],
+                'address_text': 'POISONED BY MALLORY',
+              },
+            },
+          },
+          requireVerifiedDevicesOnly: true,
+        );
+        await malloryDb.db.close();
+
+        // Driver syncs both attack rooms; victim's row must remain intact.
+        final switchBack = await switchToUser(driver2);
+        await switchBack.db.close();
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$poke_outsider',
+          roomId: outsiderRoom,
+          senderId: outsider,
+          type: carpoolPiiGrantEventType,
+          content: const {},
+          timestampMs: 999999,
+        ));
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$poke_mallory',
+          roomId: malloryRoom,
+          senderId: malloryInCircle,
+          type: carpoolPiiGrantEventType,
+          content: const {},
+          timestampMs: 9999999,
+        ));
+        await _pumpEventLoop();
+
+        var afterPoison = await driverDb.getConsentedPiiForCircle(circleRoomId);
+        expect(afterPoison, hasLength(1));
+        expect(afterPoison.single.addressText, '123 Maple St');
+        expect(afterPoison.single.medicalNotes, 'Peanut allergy');
+        expect(afterPoison.single.grantRoomId, victimGrant.grantRoomId);
+        expect(afterPoison.single.senderId, parent1);
+
+        // Mallory sends a revoke in malloryRoom -> must NOT wipe victim's row.
+        final malloryRevokeDb = await switchToUser(malloryInCircle);
+        await gateway.sendTimelineEvent(
+          malloryRoom,
+          carpoolPiiRevokeEventType,
+          {
+            'grant_room_id': malloryRoom,
+            'family_room_id': familyRoomId,
+            'circle_room_id': circleRoomId,
+            'driver_user_id': driver2,
+            'revoked_at': 10000000,
+          },
+          requireVerifiedDevicesOnly: true,
+        );
+        await malloryRevokeDb.db.close();
+
+        final switchDriverAgain = await switchToUser(driver2);
+        await switchDriverAgain.db.close();
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$poke_revoke',
+          roomId: malloryRoom,
+          senderId: malloryInCircle,
+          type: carpoolPiiRevokeEventType,
+          content: const {},
+          timestampMs: 10000000,
+        ));
+        await _pumpEventLoop();
+
+        afterPoison = await driverDb.getConsentedPiiForCircle(circleRoomId);
+        expect(afterPoison, hasLength(1));
+        expect(afterPoison.single.addressText, '123 Maple St');
+        expect(afterPoison.single.medicalNotes, 'Peanut allergy');
+
+        // Victim's own legitimate update still applies (not starved by Mallory).
+        await restoreParent();
+        await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords},
+        );
+        final switchDriverFinal = await switchToUser(driver2);
+        await switchDriverFinal.db.close();
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$poke_victim_update',
+          roomId: victimGrant.grantRoomId,
+          senderId: parent1,
+          type: carpoolPiiGrantEventType,
+          content: const {},
+          timestampMs: 10000001,
+        ));
+        await _pumpEventLoop();
+
+        final afterLegitUpdate =
+            await driverDb.getConsentedPiiForCircle(circleRoomId);
+        expect(afterLegitUpdate, hasLength(1));
+        expect(afterLegitUpdate.single.addressText, '123 Maple St');
+        expect(afterLegitUpdate.single.medicalNotes, isEmpty);
+
+        driverService.dispose();
+        await driverDb.db.close();
+        await restoreParent();
       },
     );
   });

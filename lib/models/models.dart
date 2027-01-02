@@ -28,6 +28,8 @@ class ConsentedPiiRecord {
   final String circleRoomId;
   final String memberId;
   final String driverUserId;
+  final String grantRoomId;
+  final String senderId;
   final Set<PiiField> grantedFields;
   final String addressText;
   final double? latitude;
@@ -42,6 +44,8 @@ class ConsentedPiiRecord {
     required this.circleRoomId,
     required this.memberId,
     required this.driverUserId,
+    this.grantRoomId = '',
+    this.senderId = '',
     Set<PiiField> grantedFields = const {},
     this.addressText = '',
     this.latitude,
@@ -64,6 +68,8 @@ class ConsentedPiiRecord {
       'circle_room_id': circleRoomId,
       'member_id': memberId,
       'driver_user_id': driverUserId,
+      'grant_room_id': grantRoomId,
+      'sender_id': senderId,
       'granted_fields': jsonEncode(sortedFieldNames),
       'address_text': hasAddress ? addressText : '',
       'latitude': hasAddress ? latitude : null,
@@ -86,6 +92,8 @@ class ConsentedPiiRecord {
       circleRoomId: map['circle_room_id'] as String,
       memberId: map['member_id'] as String,
       driverUserId: map['driver_user_id'] as String,
+      grantRoomId: map['grant_room_id'] as String? ?? '',
+      senderId: map['sender_id'] as String? ?? '',
       grantedFields: fields,
       addressText: hasAddress ? (map['address_text'] as String? ?? '') : '',
       latitude: hasAddress ? (map['latitude'] as num?)?.toDouble() : null,

@@ -2,9 +2,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:carpool_coordinator/models/models.dart';
+import 'package:carpool_coordinator/services/active_drive_outbox.dart';
+import 'package:carpool_coordinator/services/active_route_room_service.dart';
+import 'package:carpool_coordinator/services/background_streaming_service.dart';
+import 'package:carpool_coordinator/services/carpool_matrix_service.dart';
 import 'package:carpool_coordinator/services/database_service.dart';
 import 'package:carpool_coordinator/services/matrix_gateway.dart';
 import 'package:carpool_coordinator/services/matrix_session_service.dart';
+import 'package:carpool_coordinator/services/matrix_verification_service.dart';
+import 'package:carpool_coordinator/services/pii_consent_service.dart';
 import 'package:carpool_coordinator/services/sso_redirect_helper.dart';
 
 import 'support/fake_matrix_gateway.dart';
@@ -340,6 +346,131 @@ void main() {
       await pumpEventQueue();
       expect(sessionService.syncStatus, equals(SyncStatus.finished));
       expect(notifications, greaterThanOrEqualTo(2));
+    });
+
+    test('logout resets sibling services and stops active GPS streaming timer across re-login', () async {
+      final carpool = CarpoolMatrixService(
+        gateway: gateway,
+        dbService: dbService,
+      );
+      final piiConsent = PiiConsentService(
+        gateway: gateway,
+        dbService: dbService,
+      );
+      final verification = MatrixVerificationService(gateway: gateway);
+      final outbox = ActiveDriveOutbox(gateway: gateway, dbService: dbService);
+      final routeService = ActiveRouteRoomService(
+        gateway: gateway,
+        dbService: dbService,
+        outbox: outbox,
+      );
+      final streaming = BackgroundStreamingService(
+        activeRouteRoomService: routeService,
+      );
+      sessionService.onLoggedOut = () {
+        streaming.resetSession();
+        routeService.resetSession();
+        outbox.resetSession();
+        piiConsent.resetSession();
+        carpool.resetSession();
+        verification.resetSession();
+      };
+
+      try {
+        await sessionService.login(
+          '@alice:example.org',
+          'pw',
+          homeserverUrl: 'https://matrix.example.org',
+        );
+        gateway.setUserDeviceVerified(
+          '@alice:example.org',
+          sessionService.deviceId,
+          true,
+        );
+        await verification.refreshDevices();
+        expect(verification.devices, isNotEmpty);
+
+        final aliceFamily = await carpool.createOrGetFamilySpace('Alice');
+        await dbService.insertFamilyMember(FamilyMember(
+          memberId: 'alice_kid',
+          familyRoomId: aliceFamily.familyRoomId,
+          name: 'Alice Kid',
+          role: 'child',
+          isAdult: false,
+        ));
+        final org = await carpool.createOrganization('Soccer', '');
+        final circle = await carpool.createCircleForOrg(org.orgId, 'U10', '');
+
+        gateway.addUserDevice('@bobdriver:example.org', 'BOB_DEV', verified: true);
+        final grant = await piiConsent.grantOrUpdateChildConsent(
+          familyRoomId: aliceFamily.familyRoomId,
+          circleRoomId: circle.matrixRoomId,
+          memberId: 'alice_kid',
+          driverUserId: '@bobdriver:example.org',
+          fields: const {PiiField.addressCoords},
+        );
+        expect(grant.grantRoomId, isNotEmpty);
+        expect(carpool.activeFamilyRoomId, equals(aliceFamily.familyRoomId));
+
+        final routeRoomId = await routeService.startRouteRoom(
+          circleRoomId: circle.matrixRoomId,
+          scheduleId: org.orgId,
+          eventTimestamp: 1700000000000,
+          ridingParentUserIds: const [],
+        );
+        await streaming.startBackgroundLocationStreaming(
+          routeRoomId: routeRoomId,
+          scheduleId: org.orgId,
+          updateIntervalSeconds: 1,
+          initialLat: 34.0,
+          initialLng: -118.0,
+        );
+        expect(streaming.isBackgroundStreamingActive, isTrue);
+        expect(routeService.isRouteActive(routeRoomId), isTrue);
+
+        await sessionService.logout();
+
+        expect(carpool.activeFamilyRoomId, isNull);
+        expect(carpool.activeFamilySpaceId, isNull);
+        expect(verification.devices, isEmpty);
+        expect(verification.isCurrentDeviceVerified, isFalse);
+        expect(routeService.activeRouteRoomIds, isEmpty);
+        expect(streaming.isBackgroundStreamingActive, isFalse);
+        expect(streaming.activeRouteRoomId, isNull);
+
+        // Verify streaming timer stopped emitting after logout.
+        final eventsAfterLogout =
+            (await gateway.readTimelineEvents(routeRoomId)).length;
+        await Future<void>.delayed(const Duration(milliseconds: 1200));
+        expect(
+          (await gateway.readTimelineEvents(routeRoomId)).length,
+          equals(eventsAfterLogout),
+        );
+
+        // Re-login as User B: must NOT inherit User A's familyRoomId, grants, or route rooms.
+        await sessionService.login(
+          '@charlie:example.org',
+          'pw',
+          homeserverUrl: 'https://matrix.example.org',
+        );
+        expect(await carpool.hydrateActiveFamilyRoom(), isNull);
+        expect(carpool.activeFamilyRoomId, isNull);
+        expect(routeService.activeRouteRoomIds, isEmpty);
+        expect(
+          await piiConsent.listGrantsForCircle(
+            familyRoomId: aliceFamily.familyRoomId,
+            circleRoomId: circle.matrixRoomId,
+          ),
+          isEmpty,
+        );
+      } finally {
+        streaming.dispose();
+        routeService.dispose();
+        outbox.dispose();
+        verification.dispose();
+        piiConsent.dispose();
+        carpool.dispose();
+      }
     });
   });
 

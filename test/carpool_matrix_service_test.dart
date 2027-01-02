@@ -1615,5 +1615,96 @@ void main() {
         expect(ext.ownerUserId, '@otherparent:matrix.example.org');
       },
     );
+
+    test(
+      'empty .ics import does not wipe shared org.carpool.schedules and incoming org.carpool.alert persists as urgent announcement',
+      () async {
+        service.startSyncIngestion();
+        final org = await service.createOrganization('Alert & ICS Org', '');
+        final circle = await service.createCircleForOrg(org.orgId, 'U12', '');
+
+        const validIcs = 'BEGIN:VCALENDAR\r\n'
+            'BEGIN:VEVENT\r\n'
+            'UID:evt-1\r\n'
+            'SUMMARY:Practice\r\n'
+            'DTSTART:20270110T160000Z\r\n'
+            'DTEND:20270110T170000Z\r\n'
+            'END:VEVENT\r\n'
+            'END:VCALENDAR\r\n';
+        expect(
+          await service.importIcsContent(
+            orgSpaceId: org.orgId,
+            scheduleId: org.orgId,
+            icsContent: validIcs,
+          ),
+          1,
+        );
+        final beforeEmpty = await gateway.getRoomState(
+          org.orgId,
+          carpoolSchedulesEventType,
+          stateKey: org.orgId,
+        );
+        expect((beforeEmpty?['events'] as List), hasLength(1));
+
+        // Importing corrupt/empty .ics must NOT overwrite shared state.
+        expect(
+          await service.importIcsContent(
+            orgSpaceId: org.orgId,
+            scheduleId: org.orgId,
+            icsContent: 'NOT A VALID ICS FILE',
+          ),
+          0,
+        );
+        final afterEmpty = await gateway.getRoomState(
+          org.orgId,
+          carpoolSchedulesEventType,
+          stateKey: org.orgId,
+        );
+        expect((afterEmpty?['events'] as List), hasLength(1));
+
+        // Incoming org.carpool.alert persists to cached_announcements as urgent.
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$alert_delay_1',
+          roomId: circle.matrixRoomId,
+          senderId: '@driver2:matrix.example.org',
+          type: carpoolAlertEventType,
+          content: {
+            'circle_room_id': circle.matrixRoomId,
+            'schedule_id': org.orgId,
+            'event_timestamp': 55555,
+            'alert_type': 'delay_10m',
+            'message': 'Driver reported a 10-minute traffic delay.',
+          },
+          timestampMs: 55555,
+        ));
+        await _pumpEventLoop();
+
+        final anns = await dbService.getAnnouncements(org.orgId);
+        expect(anns, hasLength(1));
+        expect(anns.single.circleRoomId, circle.matrixRoomId);
+        expect(anns.single.isUrgent, isTrue);
+        expect(anns.single.message, contains('10-minute traffic delay'));
+      },
+    );
+
+    test('createOrGetFamilySpace links orphan family_room via setSpaceChild', () async {
+      final spaceId = await gateway.createRoom(
+        name: 'Orphan Family Space',
+        isSpace: true,
+        roomType: carpoolFamilySpaceType,
+        joinRule: 'invite',
+      );
+      final orphanRoomId = await gateway.createRoom(
+        name: 'Orphan Family Room',
+        roomType: carpoolFamilyRoomType,
+        joinRule: 'invite',
+        enableEncryption: true,
+      );
+      expect(gateway.spaceChildrenOf(spaceId), isNot(contains(orphanRoomId)));
+
+      final fam = await service.createOrGetFamilySpace('Orphan');
+      expect(fam.familyRoomId, orphanRoomId);
+      expect(gateway.spaceChildrenOf(spaceId), contains(orphanRoomId));
+    });
   });
 }
