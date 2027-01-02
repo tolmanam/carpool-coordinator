@@ -1,172 +1,191 @@
-import 'dart:convert';
-import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'package:carpool_coordinator/services/database_service.dart';
-import 'package:carpool_coordinator/services/matrix_service.dart';
+import 'package:carpool_coordinator/services/active_drive_outbox.dart';
+import 'package:carpool_coordinator/services/active_route_room_service.dart';
 import 'package:carpool_coordinator/services/background_streaming_service.dart';
-
+import 'package:carpool_coordinator/services/carpool_matrix_service.dart';
+import 'package:carpool_coordinator/services/database_service.dart';
+import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-import 'support/in_memory_device_key_store.dart';
+import 'support/fake_matrix_gateway.dart';
+
+Future<void> _pumpEventLoop() async {
+  await Future<void>.delayed(const Duration(milliseconds: 30));
+}
 
 void main() {
-  TestWidgetsFlutterBinding.ensureInitialized();
+  sqfliteFfiInit();
+  databaseFactory = databaseFactoryFfi;
 
-  setUpAll(() {
-    sqfliteFfiInit();
-    databaseFactory = databaseFactoryFfi;
-  });
+  const driver = '@driver:example.org';
+  const parentA = '@parentA:example.org';
+  const hs = 'https://matrix.example.org';
 
+  late FakeMatrixGateway gateway;
   late DatabaseService dbService;
-  late MatrixService matrixService;
+  late ActiveDriveOutbox outbox;
+  late ActiveRouteRoomService routeService;
   late BackgroundStreamingService streamingService;
-  late List<http.Request> capturedRequests;
+  late String circleRoomId;
+  late String routeRoomId;
 
   setUp(() async {
-    SharedPreferences.setMockInitialValues({});
-    capturedRequests = [];
+    gateway = FakeMatrixGateway();
+    await gateway.loginPassword(
+      username: driver,
+      password: 'pw',
+      homeserverUrl: hs,
+    );
+    gateway.addUserDevice(driver, 'DRV_DEV', verified: true);
+    gateway.addUserDevice(parentA, 'PA_DEV', verified: true);
+
+    circleRoomId = await gateway.createRoom(
+      name: 'Tuesday Circle',
+      roomType: carpoolCircleRoomType,
+      joinRule: 'restricted',
+      enableEncryption: true,
+    );
+
     dbService = DatabaseService();
     await dbService.initDatabase(inMemoryPath: inMemoryDatabasePath);
-
-    final client = MockClient((request) async {
-      capturedRequests.add(request);
-      if (request.url.path.endsWith('/login')) {
-        return http.Response(
-          jsonEncode({
-            'access_token': 'tok_123',
-            'user_id': '@driver:matrix.org',
-            'device_id': 'DEV_STREAM',
-          }),
-          200,
-        );
-      }
-      if (request.url.path.endsWith('/sync')) {
-        return http.Response('{"next_batch":"s1","rooms":{"join":{}}}', 200);
-      }
-      if (request.url.path.contains('/_matrix/client/v3/pushers/set')) {
-        return http.Response('{}', 200);
-      }
-      return http.Response('{}', 200);
-    });
-
-    matrixService = MatrixService(
+    outbox = ActiveDriveOutbox(gateway: gateway, dbService: dbService);
+    routeService = ActiveRouteRoomService(
+      gateway: gateway,
       dbService: dbService,
-      client: client,
-      deviceKeyStore: InMemoryDeviceKeyStore(),
+      outbox: outbox,
     );
     streamingService = BackgroundStreamingService(
-      matrixService: matrixService,
-      client: client,
+      activeRouteRoomService: routeService,
     );
+
+    routeRoomId = await routeService.startRouteRoom(
+      circleRoomId: circleRoomId,
+      scheduleId: 'schedule_test_101',
+      eventTimestamp: 1700000000000,
+      ridingParentUserIds: const [parentA],
+    );
+    await gateway.joinRoomAs(parentA, routeRoomId);
   });
 
   tearDown(() async {
-    await streamingService.stopBackgroundLocationStreaming();
+    streamingService.dispose();
+    routeService.dispose();
+    outbox.dispose();
+    gateway.dispose();
     await dbService.purgeAllData();
+    await dbService.db.close();
   });
 
   group('BackgroundStreamingService Unit Tests', () {
-    test('Starts and stops background location streaming and emits initial location', () async {
-      expect(streamingService.isBackgroundStreamingActive, false);
-      expect(streamingService.activeScheduleId, null);
+    test('Starts and stops background location streaming and emits initial location solely to route room', () async {
+      expect(streamingService.isBackgroundStreamingActive, isFalse);
+      expect(streamingService.activeScheduleId, isNull);
+      expect(streamingService.activeRouteRoomId, isNull);
 
       await streamingService.startBackgroundLocationStreaming(
-        'schedule_test_101',
+        routeRoomId: routeRoomId,
+        scheduleId: 'schedule_test_101',
         initialLat: 34.05,
         initialLng: -118.24,
       );
 
-      expect(streamingService.isBackgroundStreamingActive, true);
-      expect(streamingService.activeScheduleId, 'schedule_test_101');
+      expect(streamingService.isBackgroundStreamingActive, isTrue);
+      expect(streamingService.activeScheduleId, equals('schedule_test_101'));
+      expect(streamingService.activeRouteRoomId, equals(routeRoomId));
 
-      final pending = await dbService.getPendingEvents();
-      expect(pending.length, equals(1));
-      final payload = jsonDecode(pending.first['payload_json'] as String) as Map<String, dynamic>;
-      expect(payload['latitude'], equals(34.05));
-      expect(payload['longitude'], equals(-118.24));
+      final routeEvents = await gateway.readTimelineEvents(routeRoomId);
+      expect(routeEvents.length, equals(1));
+      expect(routeEvents.first.type, equals('org.carpool.location'));
+      expect(routeEvents.first.content['latitude'], equals(34.05));
+      expect(routeEvents.first.content['longitude'], equals(-118.24));
+      expect(await gateway.readTimelineEvents(circleRoomId), isEmpty);
 
       await streamingService.stopBackgroundLocationStreaming();
 
-      expect(streamingService.isBackgroundStreamingActive, false);
-      expect(streamingService.activeScheduleId, null);
+      expect(streamingService.isBackgroundStreamingActive, isFalse);
+      expect(streamingService.activeScheduleId, isNull);
+      expect(streamingService.activeRouteRoomId, isNull);
     });
 
-    test('Registers Matrix Push Gateway pusher online with expected HTTP payload', () async {
-      await matrixService.login('@driver:matrix.org', 'password', homeserverUrl: 'https://matrix.org');
-      capturedRequests.clear();
+    test('Queues initial location into ActiveDriveOutbox during dead zone and flushes on reconnect', () async {
+      gateway.failSendsOffline = true;
 
-      final success = await streamingService.registerPushGatewayPusher(
-        pushkey: 'real_pushkey_xyz123',
-        appId: 'org.carpool.coordinator',
-        appDisplayName: 'Carpool Coordinator App',
-        deviceDisplayName: 'Pixel 8 Pro',
+      await streamingService.startBackgroundLocationStreaming(
+        routeRoomId: routeRoomId,
+        scheduleId: 'schedule_test_101',
+        initialLat: 34.05,
+        initialLng: -118.24,
       );
 
-      expect(success, true);
-      final req = capturedRequests.firstWhere((r) => r.url.path == '/_matrix/client/v3/pushers/set');
-      expect(req.method, equals('POST'));
-      expect(req.headers['Authorization'], equals('Bearer tok_123'));
-      final body = jsonDecode(req.body) as Map<String, dynamic>;
-      expect(body['pushkey'], equals('real_pushkey_xyz123'));
-      expect(body['kind'], equals('http'));
-      expect(body['app_id'], equals('org.carpool.coordinator'));
-      expect(body['data']['url'], equals('https://matrix.org/_matrix/push/v1/notify'));
+      final pending = await dbService.getPendingEvents();
+      expect(pending.length, equals(1));
+      expect(pending.first['room_id'], equals(routeRoomId));
+      expect(pending.first['event_type'], equals('org.carpool.location'));
+
+      gateway.failSendsOffline = false;
+      gateway.emitSyncCompleted();
+      await _pumpEventLoop();
+
+      expect(await dbService.getPendingEvents(), isEmpty);
+      final routeEvents = await gateway.readTimelineEvents(routeRoomId);
+      expect(routeEvents.length, equals(1));
+      expect(routeEvents.first.content['latitude'], equals(34.05));
     });
 
-    test('Returns false when Push Gateway registration fails with HTTP 500', () async {
-      final failingClient = MockClient((request) async {
-        if (request.url.path.endsWith('/login')) {
-          return http.Response(
-            jsonEncode({
-              'access_token': 'tok_123',
-              'user_id': '@driver:matrix.org',
-              'device_id': 'DEV_FAIL',
-            }),
-            200,
-          );
-        }
-        if (request.url.path.endsWith('/sync')) {
-          return http.Response('{"next_batch":"s1","rooms":{"join":{}}}', 200);
-        }
-        if (request.url.path.endsWith('/pushers/set')) {
-          return http.Response('Server Error', 500);
-        }
-        return http.Response('{}', 200);
-      });
-      final failMatrix = MatrixService(
-        dbService: dbService,
-        client: failingClient,
-        deviceKeyStore: InMemoryDeviceKeyStore(),
+    test('stopBackgroundLocationStreaming with completeRoute clears outbox and leaves route room', () async {
+      gateway.failSendsOffline = true;
+      await streamingService.startBackgroundLocationStreaming(
+        routeRoomId: routeRoomId,
+        scheduleId: 'schedule_test_101',
+        initialLat: 34.05,
+        initialLng: -118.24,
       );
-      final failStreaming = BackgroundStreamingService(
-        matrixService: failMatrix,
-        client: failingClient,
-      );
-      await failMatrix.login('@driver:matrix.org', 'password', homeserverUrl: 'https://matrix.org');
+      expect((await dbService.getPendingEvents()).length, equals(1));
 
-      final success = await failStreaming.registerPushGatewayPusher(
-        pushkey: 'pushkey',
-        appId: 'org.carpool.coordinator',
-        appDisplayName: 'Carpool Coordinator App',
-        deviceDisplayName: 'Pixel 8 Pro',
-      );
-      expect(success, false);
+      gateway.failSendsOffline = false;
+      await streamingService.stopBackgroundLocationStreaming(completeRoute: true);
+
+      expect(streamingService.isBackgroundStreamingActive, isFalse);
+      expect(await dbService.getPendingEvents(), isEmpty);
+      final joined = await gateway.listRooms(memberships: const ['join']);
+      expect(joined.any((r) => r.roomId == routeRoomId), isFalse);
     });
 
-    test('Dispatches high priority alert push notification with urgent_push_alert type', () async {
-      await streamingService.sendHighPriorityAlertPushNotification(
-        'schedule_test_101',
-        'Severe Delay',
-        'Driver delayed by 15 minutes due to heavy traffic',
+    test('Refuses to start streaming when joined riding parent has no verified device', () async {
+      gateway.setUserDeviceVerified(parentA, 'PA_DEV', false);
+
+      await expectLater(
+        () => streamingService.startBackgroundLocationStreaming(
+          routeRoomId: routeRoomId,
+          scheduleId: 'schedule_test_101',
+          initialLat: 34.05,
+          initialLng: -118.24,
+        ),
+        throwsStateError,
       );
 
-      final pendingEvents = await dbService.getPendingEvents();
-      expect(pendingEvents.length, equals(1));
-      final payload = jsonDecode(pendingEvents.first['payload_json'] as String) as Map<String, dynamic>;
-      expect(payload['alert_type'], equals('urgent_push_alert'));
-      expect(payload['message'], equals('Severe Delay: Driver delayed by 15 minutes due to heavy traffic'));
+      expect(streamingService.isBackgroundStreamingActive, isFalse);
+      expect(streamingService.activeRouteRoomId, isNull);
+      expect(await dbService.getPendingEvents(), isEmpty);
+      expect(await gateway.readTimelineEvents(routeRoomId), isEmpty);
+    });
+
+    test('Emits periodic location ticks and stops cleanly on stopBackgroundLocationStreaming', () async {
+      await streamingService.startBackgroundLocationStreaming(
+        routeRoomId: routeRoomId,
+        scheduleId: 'schedule_test_101',
+        updateIntervalSeconds: 1,
+        initialLat: 34.05,
+        initialLng: -118.24,
+      );
+
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+      final countBeforeStop = (await gateway.readTimelineEvents(routeRoomId)).length;
+      expect(countBeforeStop, greaterThanOrEqualTo(2));
+
+      await streamingService.stopBackgroundLocationStreaming();
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+      expect((await gateway.readTimelineEvents(routeRoomId)).length, equals(countBeforeStop));
+      expect(await gateway.readTimelineEvents(circleRoomId), isEmpty);
     });
   });
 }
