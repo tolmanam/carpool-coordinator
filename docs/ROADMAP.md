@@ -1,328 +1,311 @@
 # Carpool Coordinator - Feature Roadmap & Technical Tracking
 
-This document serves as the official, living roadmap and technical tracking guide for developers and AI agents working on the **Carpool Coordinator** repository. It breaks down each phase from the Master Implementation Plan, Architecture Specification, and User Stories into specific deliverable and testable features.
+This document serves as the living roadmap and technical tracking guide for **Carpool Coordinator**, reconciled against the implemented Matrix SDK (`matrix ^21.0.0` + `flutter_vodozemac ^0.10.0`) codebase.
 
 ---
 
 ## 📌 Status Legend & Evaluation Criteria
-- `[x]` **Completed**: Feature logic exists in `lib/` AND is verified by passing automated unit/widget tests in `test/`.
-- `[ ]` **Pending / In Progress**: Feature is planned, partially implemented, or lacks comprehensive automated unit test coverage.
+- `[x]` **Completed**: Implemented in `lib/` with corresponding automated tests in `test/`.
+- `[ ]` **Pending / Partial / Deferred**: Planned, partially implemented, simulated, or deferred out of Phase 1.
 
 ---
 
 ## 🗺️ Master Phase Breakdown
 
 ### Phase 1: Local-First Core & Database Architecture
-*Focus: Offline SQLite persistence, RFC 5545 calendar parsing, core data models, and primary schedule views.*
+*Focus: Derived SQLite persistence (`DatabaseService`), RFC 5545 calendar parsing, core data models, and primary schedule views.*
 
 - [x] **Project Initialization & Dependency Setup**
-  - **Details**: Configure Flutter project with Material Design 3 (`useMaterial3: true`), `provider`, `sqflite`, `sqflite_common_ffi`, `sqflite_common_ffi_web`, `shared_preferences`, and `http`.
+  - **Details**: Flutter Material Design 3 (`useMaterial3: true`), `provider`, `matrix ^21.0.0`, `flutter_vodozemac ^0.10.0`, `vodozemac ^0.10.0`, `sqflite`, `sqflite_common_ffi`, `sqflite_common_ffi_web`, `file_picker ^13.6.3`, `flutter_map`, `latlong2`, `http`.
   - **User Stories**: US-403, US-404
   - **Implementation**: `pubspec.yaml`, `lib/main.dart`
   - **Test**: `test/widgets_test.dart`
 
-- [x] **Local SQLite Persistence Layer (`DatabaseService`)**
-  - **Details**: SQLite schema creation (`PRAGMA foreign_keys = ON`) and CRUD operations for `local_settings`, `cached_families`, `cached_family_members`, `cached_organizations`, `cached_carpool_circles`, `cached_org_participants`, `cached_chat_messages`, `cached_schedules`, `local_ical_events`, `cached_signups`, `cached_attendance_records`, `cached_announcements`, `cached_routes`, and `cached_pending_events`. Supports data purging. *(At-rest SQLite encryption is not yet implemented.)*
-  - **User Stories**: US-101, US-102, US-104, US-403, US-406
+- [x] **Derived SQLite Cache, `consented_pii_cache` & Active Drive Outbox (`DatabaseService`)**
+  - **Details**: SQLite schema (`PRAGMA foreign_keys = ON`) for `local_settings`, `cached_families` (keyed by `family_room_id`), `cached_family_members`, `cached_organizations`, `cached_carpool_circles`, `cached_org_participants`, `cached_chat_messages`, `cached_schedules`, `local_ical_events`, `cached_signups`, `cached_attendance_records`, `cached_announcements`, `cached_routes`, `cached_pending_events` (with `room_id`), and `consented_pii_cache`. Supports full logout purge (`purgeAllData()`). *(Unencrypted SQLite; SQLCipher is not implemented. Authoritative Matrix protocol/crypto state lives in `MatrixSdkDatabase`.)*
+  - **User Stories**: US-101, US-102, US-104, US-109, US-207, US-403, US-406
   - **Implementation**: `lib/services/database_service.dart`
   - **Test**: `test/database_service_test.dart`
 
 - [x] **Core Data Models**
-  - **Details**: Immutable Dart models with JSON/Map serialization and deserialization for all application domain entities (`Family`, `FamilyMember`, `Organization`, `CarpoolCircle`, `OrganizationParticipant`, `Schedule`, `Signup`, `LocalIcalEvent`, `RouteWaypoint`, `ChatMessage`).
-  - **User Stories**: US-101, US-102, US-106, US-107, US-206
+  - **Details**: Immutable Dart models with Map/JSON serialization (`PiiField`, `ConsentedPiiRecord`, `Family`, `FamilyMember`, `Organization`, `CarpoolCircle`, `OrganizationParticipant`, `ChatMessage`, `Schedule`, `LocalIcalEvent`, `Signup`, `AttendanceRecord`, `Announcement`, `RouteWaypoint`, `MatrixDevice`).
+  - **User Stories**: US-101, US-102, US-106, US-107, US-109, US-206
   - **Implementation**: `lib/models/models.dart`
   - **Test**: `test/database_service_test.dart`, `test/user_stories_test.dart`
 
 - [ ] **Client-Side RFC 5545 iCal Parser (`IcalParserService`)** *(Partial)*
-  - **Details**: Parses `VEVENT` blocks (`UID`, `SUMMARY`, `DTSTART`, `DTEND`) locally into `LocalIcalEvent` objects. `RRULE` parsing and HTTP feed fetching/diffing are **not yet implemented** (current code repeats each event weekly for 3 extra weeks).
+  - **Details**: Parses `VEVENT` blocks (`UID`, `SUMMARY`, `DTSTART`, `DTEND`), detects schedule overlaps (`detectScheduleConflicts`), and expands `RRULE:FREQ=WEEKLY` (honoring `COUNT=` or capping unbounded series at 4 occurrences; never fabricates repeats without `RRULE`). General `RRULE` support (`DAILY`, `MONTHLY`, `BYDAY`, `UNTIL`, `EXDATE`) remains deferred.
   - **User Stories**: US-301, US-303
   - **Implementation**: `lib/services/ical_parser_service.dart`
   - **Test**: `test/ical_parser_service_test.dart`
 
 - [x] **Schedule & Calendar Timeline Interface (`ScheduleScreen`)**
-  - **Details**: Interactive UI displaying upcoming iCal occurrences, rider signups, driver registrations, seat capacity indicators, and trigger buttons for active driving.
-  - **User Stories**: US-105, US-201, US-205, US-206
+  - **Details**: Displays upcoming iCal occurrences, multi-child/activity filters, schedule conflict banners, rider signups, driver registrations, seat capacity & booster checks, detour previews, and parental consent gating (`PiiConsentSheet`).
+  - **User Stories**: US-105, US-109, US-201, US-205, US-206, US-307
   - **Implementation**: `lib/screens/schedule_screen.dart`
-  - **Test**: `test/user_stories_test.dart`
+  - **Test**: `test/schedule_screen_test.dart`, `test/user_stories_test.dart`
 
 ---
 
-### Phase 2: Matrix HTTP Sync Engine & Group Coordination
-*Focus: Direct REST client wrapper over Matrix v3 API, space hierarchies, room chat, and signup event synchronization.*
+### Phase 2: Matrix SDK Integration, Spaces & Group Coordination
+*Focus: `matrix ^21.0.0` + `flutter_vodozemac` gateway, Family/Org/Circle Space hierarchy, live `/sync` ingestion, and encrypted group chat.*
 
-- [x] **Matrix REST Service & Authentication (`MatrixService`)**
-  - **Details**: Client-server API (`/_matrix/client/v3/`) integration supporting homeserver well-known auto-discovery (`/.well-known/matrix/client`), SSO/OIDC redirects, password authentication, 401 session invalidation, long-polling sync loop with exponential backoff, rate limit handling (429), and offline event queueing.
-  - **User Stories**: US-401, US-403
-  - **Implementation**: `lib/services/matrix_service.dart`, `lib/screens/login_screen.dart`
-  - **Test**: `test/matrix_service_test.dart`
+- [x] **Matrix SDK Client Factory, Gateway & Session Service (`MatrixSessionService`)**
+  - **Details**: `createMatrixClient` (`MatrixSdkDatabase` on `sqflite` native / `IndexedDB` Web, zero `dart:io` in shared code), `SdkMatrixGateway`, `SsoRedirectHelper`, homeserver well-known discovery, password & SSO token login, `org.carpool.user_settings` account data sync, and full logout purge.
+  - **User Stories**: US-401, US-404, US-406
+  - **Implementation**: `lib/services/matrix_client_factory.dart`, `lib/services/matrix_gateway.dart`, `lib/services/matrix_session_service.dart`, `lib/services/sso_redirect_helper.dart`, `lib/screens/login_screen.dart`
+  - **Test**: `test/matrix_session_service_test.dart`, `test/sso_redirect_helper_test.dart`, `test/login_screen_test.dart`
 
-- [x] **Matrix Space Hierarchy (Organizations & Circles)**
-  - **Details**: Represent Organizations as Matrix Spaces (`m.space`) tagged with `org.carpool.organization` metadata, and Carpool Circles as child rooms (`m.space.child`). Support client-side `mailto:` invitation generation containing `matrix.to` links.
+- [x] **Matrix Space Hierarchy (`CarpoolMatrixService`)**
+  - **Details**: Family Space (`org.carpool.family_space`) + encrypted Family Room (`org.carpool.family_room` with encrypted timeline `org.carpool.family.profile` & `org.carpool.family_location`), Organization Space (`org.carpool.organization`, `join_rules: knock` supporting both knock & invite + knock approval UI), and `restricted` E2EE Carpool Circle child rooms (`org.carpool.circle`). Supports `matrix.to` share URIs and `mailto:` invite links.
   - **User Stories**: US-103, US-301, US-302, Scenarios C-2, C-3
-  - **Implementation**: `lib/services/matrix_service.dart`, `lib/screens/circles_screen.dart`
-  - **Test**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/services/carpool_matrix_service.dart`, `lib/screens/circles_screen.dart`, `lib/screens/settings_screen.dart`
+  - **Test**: `test/carpool_matrix_service_test.dart`, `test/circles_screen_test.dart`, `test/user_stories_test.dart`
 
-- [x] **Signup Matrix Custom Events (`org.carpool.signup`)**
-  - **Details**: Publish and sync ride signups and driver registrations as custom Matrix room message events (`/send/org.carpool.signup/{txnId}`). Support optimistic local updates and background sync.
-  - **User Stories**: US-105, US-201, US-205
-  - **Implementation**: `lib/services/matrix_service.dart`, `lib/screens/schedule_screen.dart`
-  - **Test**: `test/user_stories_test.dart`, `test/matrix_service_test.dart`
+- [x] **Circle Coordination Events & Live Sync Ingestion (`org.carpool.*`)**
+  - **Details**: Publishes and ingests `org.carpool.circle.drivers` (PL 0), `org.carpool.org_participants`, `org.carpool.signup`, `org.carpool.claim_ride`, `org.carpool.transfer_route`, `org.carpool.checkin`, `org.carpool.alert`, `org.carpool.schedule_announcement`, and `org.carpool.urgent_alert` inside Circle rooms via live `/sync`.
+  - **User Stories**: US-105, US-201, US-205, US-311, US-312
+  - **Implementation**: `lib/services/carpool_matrix_service.dart`, `lib/screens/schedule_screen.dart`
+  - **Test**: `test/carpool_matrix_service_test.dart`, `test/schedule_screen_test.dart`, `test/user_stories_test.dart`
 
-- [x] **In-App Matrix Group Chat (`m.room.message`)**
-  - **Details**: Send and display text messages inside Family, Organization, and Circle rooms. Store messages in local SQLite for offline access.
+- [x] **Encrypted Matrix Group Chat (`m.room.message`)**
+  - **Details**: Sends and ingests encrypted `m.room.message` (`m.text`) across Organization, Circle, and Family rooms while blocking/excluding hidden `org.carpool.pii_grant` and `org.carpool.route_gps_room` rooms. Direct 1-on-1 DMs are omitted from the app UI.
   - **User Stories**: US-402
-  - **Implementation**: `lib/screens/circles_screen.dart`, `lib/services/database_service.dart`
-  - **Test**: `test/database_service_test.dart`
+  - **Implementation**: `lib/services/carpool_matrix_service.dart`, `lib/screens/circles_screen.dart`
+  - **Test**: `test/carpool_matrix_service_test.dart`, `test/circles_screen_test.dart`
 
-- [x] **Driver Replacement & Ride Opt-Out Workflow**
-  - **Details**: Drivers can unassign themselves from a scheduled drive; parents can opt out child ride signups. Local database updates immediately and dispatches custom state events to Matrix.
-  - **User Stories**: US-105, US-205
-  - **Implementation**: `lib/screens/schedule_screen.dart`, `lib/services/database_service.dart`
+- [ ] **Driver Replacement & Ride Opt-Out Workflow** *(Partial)*
+  - **Details**: Drivers and parents can cancel signups locally/in `ScheduleScreen`; `transferRouteSegment` exists in `CarpoolMatrixService`, while a dedicated UI workflow for driver replacement requests remains partial.
+  - **User Stories**: US-105, US-205, US-213
+  - **Implementation**: `lib/screens/schedule_screen.dart`, `lib/services/carpool_matrix_service.dart`
   - **Test**: `test/user_stories_test.dart`
 
 ---
 
-### Phase 3: Route Optimizer, Seat Capacities, and Active Route Interface
-*Focus: Client-side TSP route optimization, vehicle seat capacity enforcement, active driving mode, location streaming, and delay alerts.*
+### Phase 3: Route Optimizer, Scoped Active Route GPS Rooms & Dead-Zone Outbox
+*Focus: Client-side TSP route optimization, vehicle seat capacity enforcement, scoped E2EE route GPS rooms, and Active Drive dead-zone queueing.*
 
 - [x] **Client-Side TSP Route Optimizer (`RouteOptimizerService`)**
-  - **Details**: Greedy Traveling Salesperson Problem (TSP) solver using Haversine distance formula to calculate optimal pickup order and departure ETA offset back-calculations based on passenger home coordinates and target activity destination.
-  - **User Stories**: US-202
+  - **Details**: Greedy nearest-neighbor TSP solver using Haversine distance and UTC weekday custody resolution (`custody_schedule_json`) from own-family data or `consented_pii_cache`.
+  - **User Stories**: US-202, US-108
   - **Implementation**: `lib/services/route_optimizer_service.dart`
   - **Test**: `test/route_optimizer_service_test.dart`
 
 - [x] **Vehicle Seat Capacity Enforcement**
-  - **Details**: Include `seat_capacity` attribute in driver signup registrations; automatically cap passenger ride signups on the UI when the vehicle capacity is reached.
+  - **Details**: Enforces driver `seat_capacity` on ride signups and claims in `ScheduleScreen`.
   - **User Stories**: US-206
   - **Implementation**: `lib/models/models.dart`, `lib/screens/schedule_screen.dart`
-  - **Test**: `test/user_stories_test.dart`
+  - **Test**: `test/schedule_screen_test.dart`, `test/user_stories_test.dart`
 
-- [x] **Active Route Screen & Live GPS Location Streaming**
-  - **Details**: Interface displaying TSP pickup order, dynamic ETAs, waypoint check-in buttons, and high-frequency GPS position streaming (`org.carpool.location`) to the Matrix room.
-  - **User Stories**: US-203
-  - **Implementation**: `lib/screens/active_route_screen.dart`, `lib/services/matrix_service.dart`
-  - **Test**: `test/matrix_service_test.dart`
+- [x] **Scoped Active Route GPS Rooms (`ActiveRouteRoomService`)**
+  - **Details**: Creates `invite`-only, E2EE, `verifiedDevicesOnly: true` `org.carpool.route_gps_room` rooms inviting strictly the driver and confirmed riders' parents, streaming encrypted `org.carpool.location` events solely to that room (never the Circle room).
+  - **User Stories**: US-109, US-203
+  - **Implementation**: `lib/services/active_route_room_service.dart`, `lib/screens/active_route_screen.dart`
+  - **Test**: `test/active_route_room_service_test.dart`, `test/active_route_screen_test.dart`
 
-- [x] **Delay Alerts & Offline Location Event Queueing**
-  - **Details**: Driver delay trigger dispatches `org.carpool.alert` room messages (e.g. +5/10 min delay). When offline, alerts and location events queue in SQLite (`pending_offline_events`) and flush automatically upon network restoration.
+- [x] **Delay Alerts & Active Drive Dead-Zone Outbox (`ActiveDriveOutbox`)**
+  - **Details**: Dispatches `org.carpool.alert` to Circle rooms and queues `org.carpool.location`, `org.carpool.checkin`, and `org.carpool.alert` in `cached_pending_events` during cellular dead zones, flushing FIFO on `syncCompleted` with idempotent `txnId` and dropping permanent rejections.
   - **User Stories**: US-204, US-207
-  - **Implementation**: `lib/screens/active_route_screen.dart`, `lib/services/database_service.dart`, `lib/services/matrix_service.dart`
-  - **Test**: `test/user_stories_test.dart`, `test/matrix_service_test.dart`
+  - **Implementation**: `lib/services/active_drive_outbox.dart`, `lib/services/active_route_room_service.dart`, `lib/services/database_service.dart`, `lib/screens/active_route_screen.dart`
+  - **Test**: `test/active_drive_outbox_test.dart`, `test/active_route_room_service_test.dart`
 
 ---
 
-### Phase 4: Distributed iCal Lock Protocol & Matrix Device Key Verification
-*Focus: Multi-device background sync coordination, E2EE key inspection, and user preference controls.*
+### Phase 4: iCal Sync, SDK Device Verification & User Preferences
+*Focus: Web/mobile iCal synchronization, `org.carpool.ical_lock`, SDK device verification, and Light/Dark account-data preferences.*
 
-- [x] **Distributed iCal Lock Protocol (`org.carpool.ical_lock`)**
-  - **Details**: State event protocol ensuring only one device fetches external `.ics` feeds per time interval, avoiding redundant network requests and duplicate sync processing.
-  - **User Stories**: US-304
-  - **Implementation**: `lib/services/matrix_service.dart`
+- [x] **Web `.ics` File Upload, On-Demand URL Sync & `org.carpool.ical_lock`**
+  - **Details**: `CirclesScreen` supports manual `.ics` file upload (`file_picker ^13.6.3`) and on-demand HTTP URL sync with CORS fallback dialog (`IcalCorsBlockedException`); coordinators (PL ≥ 50) publish `org.carpool.schedules` live via `/sync`. `shouldSyncIcalFeed` and `recordIcalFeedSynced` implement `org.carpool.ical_lock` (PL 0). *(Native OS background scheduler deferred.)*
+  - **User Stories**: US-301, US-304
+  - **Implementation**: `lib/services/carpool_matrix_service.dart`, `lib/screens/circles_screen.dart`
+  - **Test**: `test/carpool_matrix_service_test.dart`, `test/circles_screen_test.dart`, `test/user_stories_test.dart`
+
+- [x] **Matrix SDK Device Management, Key Backup & SAS Verification (`MatrixVerificationService`)**
+  - **Details**: SSSS Recovery Key / Passphrase unlock (with or without optional `iv`/`mac`), server-side Key Backup (`m.megolm_backup.v1`) restoration, interactive SAS emoji verification, SDK-backed trust states (`Verified`, `Unverified`, `Blocked`), device blocking, rename, and deletion.
+  - **User Stories**: US-405
+  - **Implementation**: `lib/services/matrix_verification_service.dart`, `lib/services/matrix_gateway.dart`, `lib/screens/settings_screen.dart`
+  - **Test**: `test/matrix_verification_service_test.dart`, `test/settings_device_verification_test.dart`
+
+- [x] **Light/Dark Theme Switcher, Notification Sound & Logout Purge**
+  - **Details**: Light and Dark themes only (System theme removed), synced with `notification_sound` via Matrix account data `org.carpool.user_settings` and cached in `local_settings`. Logout confirmation dialog triggers `MatrixSessionService.logout()` (`gateway.logout()` + `DatabaseService.purgeAllData()`).
+  - **User Stories**: US-404, US-406
+  - **Implementation**: `lib/main.dart`, `lib/services/matrix_session_service.dart`, `lib/screens/settings_screen.dart`, `lib/config/app_info.dart`, `lib/widgets/about_app_dialog.dart`
+  - **Test**: `test/app_info_test.dart`, `test/matrix_session_service_test.dart`, `test/settings_device_verification_test.dart`
+
+---
+
+### Phase 5: Consent-Gated PII Sharing, Co-Parenting & Child Safety
+*Focus: Parent-only Grants Subspace, per-child consent grants/revocations, custody schedules, child safety attributes, and hand-off check-ins.*
+
+- [x] **Consent-Gated Per-Child PII Sharing & Revocation (`PiiConsentService`)**
+  - **Details**: Parent-only `org.carpool.family_grants_space` (kids excluded), hidden `verifiedDevicesOnly` E2EE `org.carpool.pii_grant` rooms, per-child toggles (`address_coords`, `medical_notes`, `emergency_contact`), invite-first + verified-device delivery, route-entry consent gate in `ScheduleScreen`, profile-edit sync, partial/full revocation (redact + `org.carpool.pii_revoke` + kick + leave; fresh room on re-grant), Circle-leave cleanup, and driver-side `consented_pii_cache` isolation.
+  - **User Stories**: US-109, US-307, US-310
+  - **Implementation**: `lib/services/pii_consent_service.dart`, `lib/widgets/pii_consent_sheet.dart`, `lib/screens/schedule_screen.dart`, `lib/screens/active_route_screen.dart`
+  - **Test**: `test/pii_consent_service_test.dart`, `test/schedule_screen_test.dart`, `test/user_stories_test.dart`
+
+- [ ] **Co-Parenting Multi-Household Scheduling** *(Partial)*
+  - **Details**: `custody_schedule_json` persists in SQLite, encrypted `org.carpool.family.profile`, and consented `org.carpool.pii_grant` payloads; `RouteOptimizerService.resolveRiderLocation` resolves UTC weekday addresses. No UI editor for custody schedules exists in `SettingsScreen`.
+  - **User Stories**: US-108, Scenario C-6
+  - **Implementation**: `lib/models/models.dart`, `lib/services/database_service.dart`, `lib/services/route_optimizer_service.dart`
   - **Test**: `test/user_stories_test.dart`
 
-- [x] **Matrix Device Management & Key Verification Controls**
-  - **Details**: Fetch device listings (`/_matrix/client/v3/devices`), upload device keys (`/keys/upload`), query remote device keys (`/keys/query`), and toggle device verification status in Settings.
-  - **User Stories**: US-405
-  - **Implementation**: `lib/services/matrix_service.dart`, `lib/screens/settings_screen.dart`
-  - **Test**: `test/matrix_service_test.dart`
-
-- [x] **Theme Switcher & App Settings (`SettingsScreen`)**
-  - **Details**: Light and Dark mode toggle wired to `MaterialApp.themeMode` via `MatrixService`, notification sound selector, and both synced per-user in Matrix account data (`org.carpool.user_settings`) with local SQLite cache. Logout shows a confirmation dialog and invokes `DatabaseService.purgeAllData()` before `matrix.logout()`.
-  - **User Stories**: US-404, US-406
-  - **Implementation**: `lib/main.dart`, `lib/services/matrix_service.dart`, `lib/screens/settings_screen.dart`, `lib/config/app_info.dart`, `lib/widgets/about_app_dialog.dart`
-  - **Test**: `test/app_info_test.dart`, `test/matrix_service_test.dart`, `test/settings_device_verification_test.dart`
-
----
-
-### Phase 5: Advanced Family Administration, Co-Parenting & Safety Capabilities
-*Focus: Co-parenting multi-household support, location privacy controls, child safety attributes, and hand-off confirmations.*
-
-- [x] **Co-Parenting Multi-Household Scheduling (US-108, Scenario C-6)**
-  - **Details**: Extend `FamilyMember` data model and SQLite schema to support day-of-week home pickup addresses/coordinates (e.g. Household A on Mon/Wed, Household B on Tue/Thu). Integrate custody schedule logic into `RouteOptimizerService` to dynamically select the active pickup location based on the event date.
-  - **User Stories**: US-108, Scenario C-6
-  - **Target Files**: `lib/models/models.dart`, `lib/services/database_service.dart`, `lib/services/route_optimizer_service.dart`
-  - **Test Target**: `test/user_stories_test.dart`
-
-- [ ] **Location Data Minimization & Scoped E2EE Sharing (US-109)** *(Stubbed)*
-  - **Details**: `sendEncryptedLocation` currently sends plaintext coordinates under `encrypted_latitude`/`encrypted_longitude` keys without real E2EE or driver-only key scoping.
-  - **User Stories**: US-109, US-307
-  - **Target Files**: `lib/services/matrix_service.dart`, `lib/screens/active_route_screen.dart`
-  - **Test Target**: `test/user_stories_test.dart`
-
-- [x] **Child Safety, Booster Seat & Medical Notes (US-110)**
-  - **Details**: Add `requires_booster_seat` (boolean) and `medical_notes` (text) fields to `FamilyMember` model and SQLite schema. Display prominent safety badges and medical alert indicators on `ActiveRouteScreen` for assigned drivers.
+- [ ] **Child Safety, Booster Seat & Medical Notes** *(Partial)*
+  - **Details**: `requires_booster_seat` and `medical_notes` display on `ActiveRouteScreen` when consented (`consented_pii_cache` / own family); `SettingsScreen` child form lacks editors for `requires_booster_seat` and `medical_notes`.
   - **User Stories**: US-110
-  - **Target Files**: `lib/models/models.dart`, `lib/services/database_service.dart`, `lib/screens/active_route_screen.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/models/models.dart`, `lib/services/database_service.dart`, `lib/screens/active_route_screen.dart`
+  - **Test**: `test/user_stories_test.dart`
 
-- [x] **Pickup & Drop-off Hand-off Verification (US-111)**
-  - **Details**: Real-time hand-off check-in buttons on `ActiveRouteScreen` dispatching `org.carpool.checkin` state events (e.g. "Child Boarded", "Child Delivered") to notify parents instantly via Matrix room updates.
-  - **User Stories**: US-111
-  - **Target Files**: `lib/screens/active_route_screen.dart`, `lib/services/matrix_service.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+- [x] **Pickup & Drop-off Hand-off Verification**
+  - **Details**: Check-in buttons on `ActiveRouteScreen` persist `AttendanceRecord` locally and dispatch `org.carpool.checkin` events to the Circle room.
+  - **User Stories**: US-111, US-312
+  - **Implementation**: `lib/screens/active_route_screen.dart`, `lib/services/carpool_matrix_service.dart`
+  - **Test**: `test/active_route_screen_test.dart`, `test/user_stories_test.dart`
 
-- [x] **Delegated Helper / Babysitter Permissions (US-112, Scenario C-7)**
-  - **Details**: Support scoped temporary helper profiles (`is_delegated_helper`, role `'helper'`) allowing trusted non-family adults (grandparents, babysitters) to drive or perform pickups without granting full family administration rights.
+- [ ] **Delegated Helper / Babysitter Permissions** *(Model Only)*
+  - **Details**: `is_delegated_helper` flag persists in `FamilyMember` and SQLite; scoped permission UI and enforcement are not implemented.
   - **User Stories**: US-112, Scenario C-7
-  - **Target Files**: `lib/models/models.dart`, `lib/services/database_service.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/models/models.dart`, `lib/services/database_service.dart`
+  - **Test**: `test/user_stories_test.dart`
 
-- [x] **Schedule Conflict & Overlap Detection (US-113)**
-  - **Details**: Multi-child schedule overlap analysis in `IcalParserService` and `ScheduleScreen` to highlight conflicting event commitments visually and prompt parents to organize carpooling early.
+- [x] **Schedule Conflict & Overlap Detection**
+  - **Details**: `IcalParserService.detectScheduleConflicts` highlights overlapping activities across selected schedules in `ScheduleScreen`.
   - **User Stories**: US-113
-  - **Target Files**: `lib/services/ical_parser_service.dart`, `lib/screens/schedule_screen.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/services/ical_parser_service.dart`, `lib/screens/schedule_screen.dart`
+  - **Test**: `test/schedule_screen_test.dart`, `test/user_stories_test.dart`
 
 ---
 
 ### Phase 6: Organization Coordinator Tools & Leadership Delegation
-*Focus: QR/link onboarding, selective location privacy policies, multi-calendar feeds, emergency broadcasts, and zero-backend leadership handoff.*
+*Focus: Knock/link onboarding, equipment logistics, urgent alerts, attendance tracking, and power-level delegation.*
 
-- [ ] **Self-Service Onboarding & Profile Offboarding (US-306)** *(Partial)*
-  - **Details**: Shareable `matrix.to` link generation and `purgeAllData()` exist. QR dialog currently shows a static `Icons.qr_code_2` icon instead of rendering a scannable QR code, and logout does not invoke `purgeAllData()`.
+- [ ] **Self-Service Onboarding & Profile Offboarding** *(Partial)*
+  - **Details**: Org Space `join_rules: knock` + moderator approval queue (`CirclesScreen`), `matrix.to` share URIs, and logout `purgeAllData()` work; QR dialog shows a static `Icons.qr_code_2` icon rather than a scannable QR code.
   - **User Stories**: US-306
-  - **Target Files**: `lib/screens/circles_screen.dart`, `lib/services/database_service.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/screens/circles_screen.dart`, `lib/services/carpool_matrix_service.dart`, `lib/services/database_service.dart`
+  - **Test**: `test/circles_screen_test.dart`, `test/user_stories_test.dart`
 
-- [x] **Space-Wide Selective Location Disclosure Policies (US-307)**
-  - **Details**: Organization-level settings to enforce space-wide address privacy, preventing non-driver circle members from accessing family street addresses.
+- [x] **Consent-Gated PII & Location Disclosure (Replaces Legacy `location_policy`)**
+  - **Details**: Enforced cryptographically via `PiiConsentService` (`org.carpool.pii_grant` rooms) and `ActiveRouteRoomService` (`org.carpool.route_gps_room`).
   - **User Stories**: US-307
-  - **Target Files**: `lib/services/matrix_service.dart`, `lib/screens/circles_screen.dart`
-  - **Test Target**: `test/matrix_service_test.dart`, `test/user_stories_test.dart`
+  - **Implementation**: `lib/services/pii_consent_service.dart`, `lib/widgets/pii_consent_sheet.dart`, `lib/screens/schedule_screen.dart`
+  - **Test**: `test/pii_consent_service_test.dart`, `test/schedule_screen_test.dart`
 
-- [x] **Equipment & Cargo Logistics Requirements (US-308)**
-  - **Details**: Attach equipment tags (sports gear, musical instruments) and booster seat counts to ride signups; check driver vehicle cargo capacity before confirming passenger signups.
+- [ ] **Equipment & Cargo Logistics Requirements** *(Partial)*
+  - **Details**: `equipment_tags` and `booster_count` persist on signups and render in `ScheduleScreen`; automatic cargo limit enforcement is not implemented.
   - **User Stories**: US-308
-  - **Target Files**: `lib/models/models.dart`, `lib/screens/schedule_screen.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/models/models.dart`, `lib/screens/schedule_screen.dart`
+  - **Test**: `test/user_stories_test.dart`
 
-- [x] **Multi-Calendar Feeds & Direct Matrix Announcements (US-309, US-311)**
-  - **Details**: Support multiple `.ics` feed URLs per Organization. Implement `org.carpool.schedule_announcement` and `org.carpool.urgent_alert` high-priority event dispatching for ad-hoc schedule changes or weather cancellations.
+- [ ] **Multi-Calendar Feeds & Direct Matrix Announcements** *(Partial)*
+  - **Details**: `org.carpool.schedule_announcement` and `org.carpool.urgent_alert` work in `ScheduleScreen` and live `/sync`; `additionalIcalFeedsJson` UI/sync is unused.
   - **User Stories**: US-309, US-311
-  - **Target Files**: `lib/services/matrix_service.dart`, `lib/services/ical_parser_service.dart`, `lib/screens/schedule_screen.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/services/carpool_matrix_service.dart`, `lib/screens/schedule_screen.dart`
+  - **Test**: `test/schedule_screen_test.dart`, `test/user_stories_test.dart`
 
-- [x] **Dynamic Emergency Contact & Medical Access Control (US-310)**
-  - **Details**: Restrict emergency contacts and child medical notes so they are visible exclusively to the assigned driver during active route execution window.
+- [x] **Consented Emergency Contact & Medical Notes Access**
+  - **Details**: Emergency contacts and child medical notes are shared strictly per-child, per-driver via `org.carpool.pii_grant` (`PiiField.emergencyContact`, `PiiField.medicalNotes`) and displayed on `ActiveRouteScreen` from `consented_pii_cache`. *(Persistent until revoked or Circle leave; optional time-bounded active-window expiry is future enhancement.)*
   - **User Stories**: US-310
-  - **Target Files**: `lib/screens/active_route_screen.dart`, `lib/services/matrix_service.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/screens/active_route_screen.dart`, `lib/services/pii_consent_service.dart`
+  - **Test**: `test/pii_consent_service_test.dart`, `test/user_stories_test.dart`
 
-- [x] **Attendance Tracking & Commute Headcount Verification (US-312)**
-  - **Details**: Record driver pickup and drop-off timestamps per participant (`org.carpool.checkin`) to maintain verifiable attendance logs for coordinators and parents.
+- [x] **Attendance Tracking & Commute Headcount Verification**
+  - **Details**: Pickup/drop-off check-ins (`org.carpool.checkin`) persist in `cached_attendance_records`.
   - **User Stories**: US-312
-  - **Target Files**: `lib/screens/active_route_screen.dart`, `lib/services/database_service.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/screens/active_route_screen.dart`, `lib/services/database_service.dart`, `lib/services/carpool_matrix_service.dart`
+  - **Test**: `test/active_route_screen_test.dart`, `test/user_stories_test.dart`
 
-- [x] **Zero-Backend Leadership Handoff & Delegated Moderation (US-313)**
-  - **Details**: Manage Matrix room power levels (`m.room.power_levels`) to promote co-coordinators or transfer Organization space ownership seamlessly without central servers.
+- [ ] **Zero-Backend Leadership Handoff & Delegated Moderation** *(Partial)*
+  - **Details**: `CarpoolMatrixService.updateRoomPowerLevels` promotes co-coordinators (`powerLevel: 50`); full ownership transfer (`100`) is not exposed in UI.
   - **User Stories**: US-313
-  - **Target Files**: `lib/services/matrix_service.dart`, `lib/screens/circles_screen.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/services/carpool_matrix_service.dart`, `lib/screens/circles_screen.dart`
+  - **Test**: `test/user_stories_test.dart`
 
 ---
 
-### Phase 7: Native Matrix Rust SDK Integration & Background Streaming
-*Focus: Zero-trust end-to-end Megolm encryption via matrix-rust-sdk FFI bindings, native background location streaming, and Matrix Push Gateway integration.*
+### Phase 7: Web WASM Deployment & Deferred Native Platform Integrations
+*Focus: Production Vodozemac WASM on Web, Apple-readiness, and deferred native OS background/GPS/push integrations.*
 
-- [ ] **Native `matrix-rust-sdk` FFI Bindings** *(Stubbed)*
-  - **Details**: `MatrixRustSdkBinding` defines a Dart abstraction interface with conditional FFI loading, but native Rust symbols are not bound and the Dart fallback uses plain Base64 encoding (not real Olm/Megolm E2EE).
-  - **Target Files**: `lib/services/matrix_rust_sdk_binding.dart`, `lib/services/matrix_service.dart`
-  - **Test Target**: `test/matrix_rust_sdk_test.dart`
+- [x] **Web WASM Crypto & CI Deployment Pipeline**
+  - **Details**: `matrix_client_factory_web.dart` initializes `vodozemac` WASM (`./pkg/`) with `if (!vod.isInitialized())`; `.github/workflows/deploy_web.yml` downloads and SHA-256-verifies `vodozemac-web.zip` into `web/pkg/` and sets up `sqflite_common_ffi_web` before `flutter build web --release`.
+  - **Implementation**: `lib/services/matrix_client_factory_web.dart`, `.github/workflows/deploy_web.yml`
 
-- [ ] **Background Location Streaming & Matrix Push Gateway** *(Simulated)*
-  - **Details**: `BackgroundStreamingService` simulates periodic GPS drift on a `Timer` (no real device GPS plugin integrated) and registers a Matrix Push Gateway pusher (`/_matrix/client/v3/pushers/set`).
-  - **Target Files**: `lib/services/background_streaming_service.dart`, `android/app/src/main/AndroidManifest.xml`
-  - **Test Target**: `test/background_streaming_test.dart`
+- [ ] **Real Device GPS Sensor Plugin (`geolocator`)** *(Deferred / Simulated)*
+  - **Details**: `BackgroundStreamingService` simulates periodic GPS drift on a `Timer` and sends encrypted `org.carpool.location` via `ActiveRouteRoomService`. Real device GPS integration is deferred.
+  - **Target Files**: `lib/services/background_streaming_service.dart`
+  - **Test**: `test/background_streaming_test.dart`
+
+- [ ] **Background OS Push Notifications (FCM / APNs Push Gateway)** *(Deferred)*
+  - **Details**: Requires a Matrix Push Gateway (e.g., Sygnal or UnifiedPush) and platform push registration; deferred out of Phase 1.
+
+- [ ] **Native OS Background Scheduler (`workmanager` / `BGTaskScheduler`)** *(Deferred)*
+  - **Details**: Periodic background iCal sync worker hooking into `shouldSyncIcalFeed` / `recordIcalFeedSynced` is deferred.
+
+- [ ] **Apple Platform Scaffolding (`ios/`, `macos/`)** *(Deferred)*
+  - **Details**: `ios/` and `macos/` project directories are not generated yet; shared services keep zero `dart:io` imports, use `flutter_vodozemac` (SPM-ready), and abstract SSO redirects via `SsoRedirectHelper`.
 
 ---
 
 ### Phase 8: Advanced Driver Safety, Liability & Social Dynamics
-*Focus: Detour thresholds, objective seat capping rules, driver credential attestation, child equipment verification, and emergency route transfers.*
+*Focus: Detour thresholds, seat allocation, driver attestation, booster equipment checks, and route transfers.*
 
-- [x] **Route Impact Preview & Detour Thresholds (US-208)**
-  - **Details**: Pre-calculate pickup route time/distance delta before driver confirmation; enforce driver-configured maximum detour threshold (e.g. max +15 min detour).
+- [x] **Route Impact Preview & Detour Thresholds**
+  - **Details**: Pre-calculates detour delta against `max_detour_minutes` in `ScheduleScreen` using own family or `consented_pii_cache` coordinates.
   - **User Stories**: US-208
-  - **Target Files**: `lib/services/route_optimizer_service.dart`, `lib/screens/schedule_screen.dart`
-  - **Test Target**: `test/route_optimizer_service_test.dart`
+  - **Implementation**: `lib/services/route_optimizer_service.dart`, `lib/screens/schedule_screen.dart`
+  - **Test**: `test/route_optimizer_service_test.dart`
 
-- [x] **Automated Seat Allocation Rules & Objective Capping (US-209)**
-  - **Details**: Support passenger ride requests and driver claiming workflow; close passenger signups automatically when vehicle capacity limits are reached.
+- [ ] **Automated Seat Allocation Rules & Objective Capping** *(Partial)*
+  - **Details**: Passenger request/claim (`org.carpool.claim_ride`) and capacity cap work; proximity/family-preference allocation rules and waitlists are not implemented.
   - **User Stories**: US-209
-  - **Target Files**: `lib/screens/schedule_screen.dart`, `lib/models/models.dart`, `lib/services/matrix_service.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/screens/schedule_screen.dart`, `lib/services/carpool_matrix_service.dart`
+  - **Test**: `test/user_stories_test.dart`
 
-- [x] **Driver License, Insurance & Liability Attestation (US-210)**
-  - **Details**: Optional profile storage for driver license, active insurance attestation, and annual organization liability confirmation.
+- [ ] **Driver License, Insurance & Liability Attestation** *(Partial)*
+  - **Details**: Optional fields persist in `cached_family_members`; no compliance gating or encrypted-at-rest storage.
   - **User Stories**: US-210
-  - **Target Files**: `lib/models/models.dart`, `lib/screens/settings_screen.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/models/models.dart`, `lib/screens/settings_screen.dart`
+  - **Test**: `test/user_stories_test.dart`
 
-- [x] **Booster Seat & Safety Equipment Verification (US-211)**
-  - **Details**: Match child safety seat requirements (booster/rear-facing) against vehicle equipment capabilities specified by the driver before approving signups.
+- [ ] **Booster Seat & Safety Equipment Verification** *(Partial)*
+  - **Details**: Checks `supportsBoosterSeats` and `boosterCapacity`; no per-seat rear-facing vs booster distinction.
   - **User Stories**: US-211
-  - **Target Files**: `lib/screens/schedule_screen.dart`, `lib/models/models.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/screens/schedule_screen.dart`, `lib/models/models.dart`
+  - **Test**: `test/user_stories_test.dart`
 
-- [x] **Pickup & Drop-off Handoff Verification (US-212)**
-  - **Details**: Optional PIN verification for child handoffs at pickup and destination delivery acknowledgment upon parent request.
+- [x] **Pickup & Drop-off PIN Verification**
+  - **Details**: Optional local handoff PIN entry in `ScheduleScreen` (never broadcast on Matrix timeline) verified on `ActiveRouteScreen`.
   - **User Stories**: US-212
-  - **Target Files**: `lib/screens/active_route_screen.dart`, `lib/services/matrix_service.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/screens/active_route_screen.dart`, `lib/screens/schedule_screen.dart`
+  - **Test**: `test/active_route_screen_test.dart`, `test/schedule_screen_test.dart`
 
-- [x] **Emergency Route Handoff & Segment Transfer Protocol (US-213)**
-  - **Details**: Transfer active or upcoming route segments between verified circle drivers during vehicle breakdown or emergency re-routing.
+- [ ] **Emergency Route Handoff & Segment Transfer Protocol** *(Partial)*
+  - **Details**: `CarpoolMatrixService.transferRouteSegment` dispatches `org.carpool.transfer_route`; no UI trigger exists on `ActiveRouteScreen`.
   - **User Stories**: US-213
-  - **Target Files**: `lib/services/matrix_service.dart`, `lib/screens/active_route_screen.dart`
-  - **Test Target**: `test/user_stories_test.dart`
+  - **Implementation**: `lib/services/carpool_matrix_service.dart`
+  - **Test**: `test/carpool_matrix_service_test.dart`, `test/user_stories_test.dart`
 
 ---
 
-### Phase 9: Matrix Login & Security Key Verification
-*Focus: Modernized Element/Cinny login, homeserver auto-discovery, Matrix Secret Storage (SSSS / MSC1946 / MSC2366), cross-signing device verification, and session trust management.*
+## 🧪 Automated Test Suite Inventory (`test/`)
 
-- [x] **Cinny/Element-Aligned Login & Homeserver Discovery**
-  - **Details**: Pure Matrix ID host and port preservation (`@alice:domain:port` -> `https://domain:port`), homeserver well-known auto-discovery, custom homeserver toggle, debounced dynamic login flow detection (`m.login.password`, `m.login.sso`), clean inputs without prefilled credentials, and SSO identity provider buttons.
-  - **User Stories**: US-401
-  - **Target Files**: `lib/screens/login_screen.dart`, `lib/services/matrix_service.dart`
-  - **Test Target**: `test/login_screen_test.dart`, `test/matrix_service_test.dart`
-
-- [x] **Matrix Secret Storage (SSSS) Cryptographic Primitives (`MatrixSecretStorage`)**
-  - **Details**: Matrix Cryptographic Key Representation Base58 recovery key encoding/decoding (35 bytes = `0x8B 0x01` + 32-byte key + XOR parity = 48 chars in 12 groups of 4), whitespace stripping, PBKDF2-HMAC-SHA512 passphrase key derivation (UTF-8 salt, offloaded via Flutter `compute`), AES-256-CTR and HMAC-SHA256 MAC verification in constant time, and MSC1946 secret payload decryption.
-  - **User Stories**: US-405
-  - **Target Files**: `lib/services/matrix_ssss.dart`
-  - **Test Target**: `test/matrix_ssss_test.dart`
-
-- [x] **Device Key Generation, Canonical JSON & Cross-Signing Upload**
-  - **Details**: Ed25519 and Curve25519 device key generation, secure persistence in `flutter_secure_storage` (`DeviceKeyStore`), canonical JSON normalization, real device keys publishing to `/_matrix/client/v3/keys/upload`, cross-signing self-signing key decryption, and dual signature upload to `/_matrix/client/v3/keys/signatures/upload`.
-  - **User Stories**: US-405
-  - **Target Files**: `lib/services/matrix_device_keys.dart`, `lib/services/matrix_service.dart`
-  - **Test Target**: `test/matrix_device_keys_test.dart`, `test/matrix_service_test.dart`
-
-- [x] **Element-Style Device Verification & Session Management UI**
-  - **Details**: Unverified session warning banner, single "Security Key" modal supporting both 48-character recovery keys and passphrases with inline error guidance, visual trust shields (verified green, unverified amber, blocked red), formatted 4-character Ed25519 key fingerprints, session renaming, confirmation dialogs for device logout/signout, and persistent device blocking with prior state restoration upon unblock.
-  - **User Stories**: US-405
-  - **Target Files**: `lib/screens/settings_screen.dart`, `lib/services/matrix_service.dart`
-  - **Test Target**: `test/settings_device_verification_test.dart`, `test/matrix_service_test.dart`
-
----
-
-## 🧪 Summary of Automated Test Suite
-
-| Test File | Covered Functionality | Test Count / Status |
-| :--- | :--- | :--- |
-| `test/database_service_test.dart` | SQLite schema, tables, CRUD, cascading deletes, offline queueing, logout cleanup | **Passed** |
-| `test/ical_parser_service_test.dart` | RFC 5545 feed parsing, VEVENT extraction, recurrence expansion | **Passed** |
-| `test/route_optimizer_service_test.dart` | Haversine distance, greedy TSP solver, departure ETA offset calculation | **Passed** |
-| `test/matrix_service_test.dart` | Discovery, authentication, sync loop, device keys upload, SSSS verification, cross-signing signature upload, delay alerts, custom events | **Passed** |
-| `test/user_stories_test.dart` | Comprehensive coverage for US-101 through US-404, dual-role scenarios C-1–C-5 | **Passed** |
-| `test/widgets_test.dart` | Material 3 widgets (`EmptyStateWidget`, `OnboardingScreen`) | **Passed** |
-| `test/app_info_test.dart` | Compile-time `--dart-define` metadata & `AboutAppDialog` rendering | **Passed** |
-| `test/matrix_rust_sdk_test.dart` | Native matrix-rust-sdk FFI binding initialization, session, & key encryption | **Passed** |
-| `test/background_streaming_test.dart` | Background location streaming, Push Gateway pusher setup & high priority alerts | **Passed** |
-| `test/active_route_screen_test.dart` | Active route empty state, missing coordinates banner, TSP waypoint rendering, PIN verification handoff check-ins | **Passed** |
-| `test/matrix_ssss_test.dart` | SSSS Base58 recovery key codec (48-char), PBKDF2 passphrase derivation, key MAC check, AES-CTR/HMAC secret decryption | **Passed** |
-| `test/matrix_device_keys_test.dart` | Ed25519/X25519 key derivation, canonical JSON normalization, signing, `DeviceKeyStore` secure persistence | **Passed** |
-| `test/settings_device_verification_test.dart` | Settings unverified banner, Element-style Security Key dialog, trust shields, device block/unblock, logout confirmation | **Passed** |
-| `test/login_screen_test.dart` | Clean inputs, Matrix ID host:port detection, custom homeserver toggle, SSO provider list, debounced flow status | **Passed** |
-| `test/schedule_screen_test.dart` | Seat capacity blocking (US-206), custom handoff PIN validation (US-212), driver Matrix signup dispatch (US-201), urgent alert banner (US-311) | **Passed** |
+| Test File | Covered Functionality |
+| :--- | :--- |
+| `test/active_drive_outbox_test.dart` | FIFO outbox enqueueing, `room_id` routing, idempotent `txnId` flush, deactivation cleanup, permanent rejection pruning |
+| `test/active_route_room_service_test.dart` | Scoped `org.carpool.route_gps_room` creation, verified-devices-only enforcement, dead-zone queueing, rider kick, route completion |
+| `test/active_route_screen_test.dart` | Active route UI, consented PII lookups, missing coordinates banner, TSP waypoints, PIN handoff check-ins |
+| `test/app_info_test.dart` | Compile-time `--dart-define` metadata & `AboutAppDialog` |
+| `test/background_streaming_test.dart` | Simulated GPS timer streaming over `ActiveRouteRoomService` |
+| `test/carpool_matrix_service_test.dart` | Family Space/Room, Org Space `knock`, `restricted` Circles, iCal upload/sync/CORS, signups, claims, transfers, chat, live `/sync` ingestion |
+| `test/circles_screen_test.dart` | Org/Circle UI, pending knock approval/rejection, `.ics` upload / CORS fallback, PII consent trigger, group chat |
+| `test/database_service_test.dart` | SQLite schema (`family_room_id`, `consented_pii_cache`, `cached_pending_events`), CRUD, cascading deletes, `purgeAllData()` |
+| `test/ical_parser_service_test.dart` | RFC 5545 `VEVENT` parsing, explicit `RRULE:FREQ=WEEKLY` expansion, overlap detection |
+| `test/login_screen_test.dart` | Matrix ID `host:port` parsing, discovery, custom homeserver toggle, password & SSO login UI |
+| `test/matrix_session_service_test.dart` | Discovery, login flows, `org.carpool.user_settings` account data sync, `SyncStatus`, full logout purge |
+| `test/matrix_verification_service_test.dart` | SSSS unlock & `m.megolm_backup.v1` Key Backup restore, SAS emoji verification, device blocking, rename, deletion |
+| `test/pii_consent_service_test.dart` | Parent-only Grants Subspace, invite-first & verified-only delivery, per-child consent grants, profile-edit sync, partial/full revocation, Circle-leave cleanup |
+| `test/route_optimizer_service_test.dart` | Haversine distance, greedy TSP solver, UTC weekday custody resolution, departure ETA offset |
+| `test/schedule_screen_test.dart` | Seat capacity caps, parental consent gate before route join/claim, detour preview, PIN dialog, urgent alerts |
+| `test/settings_device_verification_test.dart` | Settings unverified banner, Key Backup status, Security Key & SAS modals, device shields, block/unblock, logout confirmation |
+| `test/sso_redirect_helper_test.dart` | Platform-neutral SSO redirect URL building & `loginToken` extraction |
+| `test/user_stories_test.dart` | End-to-end coverage across user stories and multi-role scenarios |
+| `test/widgets_test.dart` | Material 3 widgets (`EmptyStateWidget`, `OnboardingScreen`) |

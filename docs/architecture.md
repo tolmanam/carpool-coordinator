@@ -1,220 +1,198 @@
 # Technical Architecture & Design - Carpool Coordinator
 
-This document defines the core architecture, decentralized philosophy, and platform constraints of the **Carpool Coordinator** application.
+This document defines the core architecture, Matrix Space & Room topology, cryptographic privacy model, storage split, and platform constraints of **Carpool Coordinator**.
 
 ---
 
 ## 1. Decentralization Philosophy: Why Matrix?
 
-To achieve **zero cloud hosting or database maintenance costs** and absolute privacy for families, we eliminate central application servers. Instead, we use **Matrix** (the open standard for secure, decentralized, real-time communication) as our virtual backend.
-
-```text
-┌────────────────────────────────────────────────────────────────────────┐
-│                        Mobile Client (Flutter)                         │
-│                                                                        │
-│   ┌─────────────────────────┐            ┌─────────────────────────┐   │
-│   │   IcalParserService     │            │ RouteOptimizerService   │   │
-│   │   (Background Sync &    │            │ (In-app Heuristic TSP + │   │
-│   │   State Coordination)   │            │   Dynamic ETA Engine)   │   │
-│   └─────────────────────────┘            └─────────────────────────┘   │
-│                                                                        │
-│   ┌─────────────────────────┐            ┌─────────────────────────┐   │
-│   │     DatabaseService     │            │      MatrixService      │   │
-│   │    (Local SQLite with   │            │ (Sync / Send Room State │   │
-│   │    sqflite / FFI)       │            │   & Message Events)     │   │
-│   └─────────────────────────┘            └─────────────────────────┘   │
-│                                                                        │
-└───────────────────────────────────┬────────────────────────────────────┘
-                                    │
-                                    │ Matrix Client-Server HTTP API v3
-                                    ▼
-┌────────────────────────────────────────────────────────────────────────┐
-│                        Decentralized Federated                         │
-│                           Matrix Homeservers                           │
-│                     (matrix.org, self-hosted, etc.)                    │
-└────────────────────────────────────────────────────────────────────────┘
-```
-
-### Direct Mapping of Concepts
-
-* **Identity & Authentication**: Users authenticate with any Matrix homeserver using their standard Matrix ID (`@user:server.org`) and credentials or federated SSO/OIDC. At least one adult per family has a Matrix ID to log in and participate on behalf of the family. (See [Matrix Connection Specification](MATRIX_CONNECTION.md) for homeserver auto-discovery, authentication, and sync resilience protocols).
-* **Family Group**: Modeled as a private Matrix Room containing household members (adults, children, drivers) and individual profile details (email, phone, avatar, emergency contact, booster seat flags, medical notes).
-* **Organization**: Represented as a Matrix Space (`m.space`) tagged with `org.carpool.organization: true` or designated Carpool Coordinator space metadata properties. Organizations manage shared schedules (iCal feeds).
-* **Carpool Circle**: Represented as child Matrix Rooms (`m.space.child`) under an Organization Space. Families in an Organization subdivide into overlapping circles to manage specific pickup/dropoff responsibilities.
-* **State Sync**: Shared group profiles (member details, home coordinates) and destination configurations are stored directly in Matrix rooms as standard **Matrix State Events** (`m.room.state`).
-* **Group Messaging / Chat**: Basic group chat is enabled inside Family rooms, Organization spaces/rooms, and Carpool Circle rooms using `m.room.message`. Direct 1-on-1 messaging between individuals across families is prevented within the app interface.
-* **Schedules & Sign-ups**: Shifts, attendance sign-ups, vehicle seat capacity limits, and equipment requirements are shared as custom Matrix Message Events (`org.carpool.signup`).
-* **Real-Time Coordinates & ETAs**: Streamed during active carpools as ephemeral, high-frequency room messages (`org.carpool.location`).
-
----
-
-## 2. Shift to Client-Side Processing
-
-All heavy computational tasks are distributed to individual user devices, eliminating the need for backend servers:
-
-1. **Local Storage**: All persistent structures (local user settings, cached family profiles, synced calendars, and offline events) are stored locally in a SQLite database via `sqflite` (mobile), `sqflite_common_ffi` (desktop/tests), or `sqflite_common_ffi_web` (web) managed via `DatabaseService`. *(Note: at-rest database encryption via SQLCipher is planned, not yet implemented.)*
-2. **Local Route & ETA Solvers**: Driving routes are calculated in the driver's application using client-side Traveling Salesperson Problem (TSP) algorithms with Haversine distance calculations in `RouteOptimizerService`.
-3. **iCal Fetching & Syncing**: Native Android, iOS, Desktop, and Web clients fetch external `.ics` feeds directly from calendar hosts, parsing them locally via `IcalParserService`.
-
----
-
-## 3. Distributed Background iCal Coordination
-
-To keep schedules up to date without a central server or duplicate network calls, clients coordinate background tasking using a lightweight state-locking protocol:
-
-```text
-┌────────────────┐         ┌────────────────┐         ┌───────────────────┐
-│  Client App 1  │         │  Matrix Room   │         │ External iCal URL │
-└───────┬────────┘         └───────┬────────┘         └─────────┬─────────┘
-        │                          │                            │
-        │ Wakes up in background   │                            │
-        │                          │                            │
-        ├─────────────────────────>│                            │
-        │ Queries last sync time   │                            │
-        │ (org.carpool.ical_lock)  │                            │
-        │                          │                            │
-        │ [Expired / Needs Sync]   │                            │
-        │                          │                            │
-        ├──────────────────────────┼───────────────────────────>│
-        │                          │                            │ Fetches Raw .ics
-        │                          │<───────────────────────────┤
-        │                          │                            │
-        │ Parses & Detects changes │                            │
-        │                          │                            │
-        ├─────────────────────────>│                            │
-        │ Updates Schedule state   │                            │
-        │ (org.carpool.schedules)  │                            │
-        │                          │                            │
-        ├─────────────────────────>│                            │
-        │ Releases Lock            │                            │
-        │ (org.carpool.ical_lock)  │                            │
-```
-
-### The iCal Lock State Protocol
-
-To prevent multiple family members' background workers from hammering the same iCal feed simultaneously, clients use a Matrix State Event `org.carpool.ical_lock` to coordinate:
-
-1. **State Event Structure (`org.carpool.ical_lock`)**:
-   ```json
-   {
-     "last_sync_timestamp": 1698391800000,
-     "synced_by": "@alice:matrix.org",
-     "ical_feed_url": "https://sports-club.org/calendars/u10.ics"
-   }
-   ```
-2. **Background Execution Loop**:
-   * The OS background task runner wakes up the client app (e.g. every 4–6 hours).
-   * The client fetches the current `org.carpool.ical_lock` state event from the Matrix Room.
-   * If `currentTime - last_sync_timestamp` is less than the sync interval (e.g. 4 hours), the client immediately finishes (no work needed).
-   * If the lock has expired, the client:
-     1. Fetches the `.ics` file directly from the internet.
-     2. Parses it locally using `IcalParserService`.
-     3. Checks for new, updated, or canceled events.
-     4. Publishes any delta changes as an updated `org.carpool.schedules` state event.
-     5. Updates the `org.carpool.ical_lock` state event with the new timestamp and its Matrix ID.
-3. **Matrix Native Push Notifications**: When an updated calendar event or cancelation notice is published to the room, the Matrix homeserver delivers native push notifications (via FCM/APNs) to all other group participants, updating their local offline databases immediately.
-
----
-
-## 4. Real-Time Tracking & Dynamic ETA Calculations
-
-When an active carpool starts, real-time location and dynamic ETA updates are achieved without paid third-party servers:
-
-1. **High-Frequency Ephemeral Location Streaming**:
-   * The driving client streams its current GPS coordinates every 15–30 seconds as standard Matrix room message events of type `org.carpool.location`.
-   * These events are marked with a short Time-To-Live (TTL) or ignored in long-term room history threads to prevent bloating homeserver storage.
-2. **Client-Side Dynamic ETA Engine**:
-   * The driver's client is responsible for calculating remaining pick-up ETAs using `RouteOptimizerService`.
-   * Using its current coordinates, the remaining waypoint coordinates, and a client-side routing algorithm (or straight-line Haversine calculation with local speed multipliers), the driver's client computes arrival times at each subsequent stop.
-   * The driver's client publishes these computed ETAs directly within the `org.carpool.location` event payload.
-   * **Receiving clients** read pre-computed ETAs from the incoming stream and display them natively, keeping coordinate rendering extremely fast and lightweight.
-
----
-
-## 5. Matrix Device Management & End-to-End Encryption (E2EE)
-
-To ensure privacy, encrypted message decryption, and device trust:
-
-### Device Management Architecture
-1. **Device ID Registration**: Every Matrix session login registers or reuses a unique `device_id` returned by `/_matrix/client/v3/login`.
-2. **Device Key Upload & Query**:
-   - Device keys (`MatrixDeviceKeys`: Curve25519 identity key and Ed25519 signing key) are generated from cryptographically secure seeds and stored in `flutter_secure_storage` (`DeviceKeyStore`).
-   - Published along with canonical JSON self-signatures and one-time keys via `/_matrix/client/v3/keys/upload`.
-   - Other room participants' device keys and user cross-signing master keys are queried via `/_matrix/client/v3/keys/query`.
-3. **Device Verification State Machine (SSSS & Cross-Signing Flow)**:
-   - Each user session starts in `Unverified` state (amber shield and unverified session warning banner).
-   - **Verification Trigger**: User submits their standard 48-character Matrix Base58 Security Key or recovery passphrase.
-   - **Secret Storage (SSSS)**: `MatrixSecretStorage` fetches `m.secret_storage.default_key` and `m.secret_storage.key.<keyId>` from Matrix account data. For passphrases, derives a 256-bit key via PBKDF2-HMAC-SHA512 (UTF-8 salt, offloaded to background threads via Flutter `compute`). Validates key against description `iv` and `mac`.
-   - **Cross-Signing Decryption**: Decrypts `m.cross_signing.self_signing` ciphertext using AES-256-CTR and verifies HMAC-SHA256 in constant time, recovering the 32-byte Ed25519 self-signing private seed.
-   - **Dual Signing & Signature Upload**:
-     - Signs the current device's Ed25519 public key using the decrypted self-signing key.
-     - Signs the user's master cross-signing public key using the device's Ed25519 private key.
-     - Submits signatures via `POST /_matrix/client/v3/keys/signatures/upload`.
-   - **Verified State**: Persists `Verified` status in `SharedPreferences`, updates in-memory session registry, hides the unverified banner, and renders a green verified shield.
-   - **Blocked State & Restoration**: Blocking a device marks it `Blocked` (red shield) and records its previous status (`Unverified` or `Verified`). Unblocking restores the exact prior status.
-   - **Logout / Reset**: Clears verification state, fingerprints, and in-memory device keys upon logout or device deletion. It also deletes the persisted Ed25519/X25519 seeds from `DeviceKeyStore` (`flutter_secure_storage`).
+To achieve **zero cloud hosting or central database maintenance costs** and strong cryptographic privacy for families, **Carpool Coordinator** uses **Matrix** as its decentralized coordination and encrypted transport layer, powered by the Dart Matrix SDK (`matrix ^21.0.0`) and Vodozemac (`flutter_vodozemac ^0.10.0` / `vodozemac ^0.10.0`).
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                            Matrix Login Session                             │
-│                  POST /_matrix/client/v3/login → device_id                  │
-└──────────────────────────────────────┬──────────────────────────────────────┘
-                                       │
-                                       ▼
+│                    Flutter Client (Android & Web; Apple-Ready)              │
+│                                                                             │
+│  ┌───────────────────────────────────┐ ┌─────────────────────────────────┐  │
+│  │        MatrixSessionService       │ │    MatrixVerificationService    │  │
+│  │  (Auth, SSO, org.carpool.user_    │ │ (SSSS, Key Backup m.megolm_     │  │
+│  │   settings, Logout Purge)         │ │  backup.v1, SAS Emoji, Devices) │  │
+│  └─────────────────┬─────────────────┘ └────────────────┬────────────────┘  │
+│                    │                                    │                   │
+│  ┌─────────────────┴─────────────────┐ ┌────────────────┴────────────────┐  │
+│  │       CarpoolMatrixService        │ │        PiiConsentService        │  │
+│  │ (Family Space/Room, Org Space,    │ │ (Parent Grants Subspace, E2EE   │  │
+│  │  Circles, iCal, Signups, Chat)    │ │  Per-Child Grant Rooms, Revoke) │  │
+│  └─────────────────┬─────────────────┘ └────────────────┬────────────────┘  │
+│                    │                                    │                   │
+│  ┌─────────────────┴─────────────────┐ ┌────────────────┴────────────────┐  │
+│  │    ActiveRouteRoomService +       │ │    IcalParserService &          │  │
+│  │  ActiveDriveOutbox / Background   │ │    RouteOptimizerService        │  │
+│  │  Streaming (Scoped GPS Rooms)     │ │    (In-App TSP & Dynamic ETAs)  │  │
+│  └─────────────────┬─────────────────┘ └────────────────┬────────────────┘  │
+│                    │                                    │                   │
+│  ┌─────────────────┴────────────────────────────────────┴────────────────┐  │
+│  │         MatrixGateway / SdkMatrixGateway        │   DatabaseService   │  │
+│  │    (matrix ^21.0.0 + flutter_vodozemac / WASM)  │  (Derived SQLite &  │  │
+│  │           -> MatrixSdkDatabase                  │   consented_pii /   │  │
+│  │         (sqflite / IndexedDB)                   │   ActiveDriveOutbox)│  │
+│  └─────────────────────────────────┬─────────────────────────────────────┘  │
+└────────────────────────────────────┼────────────────────────────────────────┘
+                                     │ Matrix Client-Server HTTP API v3
+                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│             Device Key Generation & Secure Storage (MatrixDeviceKeys)       │
-│  - Ed25519 signing key + Curve25519 identity key (flutter_secure_storage)   │
-│  - Canonical JSON Ed25519 self-signature                                    │
-│  - POST /_matrix/client/v3/keys/upload                                      │
-└──────────────────────────────────────┬──────────────────────────────────────┘
-                                       │
-                                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                    Initial Session State: [Unverified]                      │
-│                (Amber warning banner displayed in UI)                       │
-└──────────────────────────────────────┬──────────────────────────────────────┘
-                                       │
-                    User enters Recovery Key (48-char Base58)
-                    or Recovery Passphrase
-                                       │
-                                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                 Matrix Secret Storage (SSSS / MSC1946 / MSC2366)            │
-│  1. GET account_data/m.secret_storage.default_key & key.<keyId>             │
-│  2. MatrixRecoveryKey.decode(key) or PBKDF2-HMAC-SHA512(passphrase)         │
-│  3. Constant-time HMAC-SHA256 MAC validation                                │
-│  4. AES-256-CTR decryption of account_data/m.cross_signing.self_signing      │
-│     → 32-byte Ed25519 self-signing seed recovered                           │
-└──────────────────────────────────────┬──────────────────────────────────────┘
-                                       │
-                                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                         Dual Cross-Signing & Upload                         │
-│  1. Self-signing key signs current device Ed25519 key                        │
-│  2. Device Ed25519 key signs user's master cross-signing key                │
-│  3. POST /_matrix/client/v3/keys/signatures/upload                          │
-└──────────────────────────────────────┬──────────────────────────────────────┘
-                                       │
-                   ┌───────────────────┴───────────────────┐
-                   ▼                                       ▼
-     ┌───────────────────────────┐           ┌───────────────────────────┐
-     │   State: [Verified]       │           │   Action: [Block Device]  │
-     │ - Green shield icon       │           │ - Red shield icon         │
-     │ - Warning banner hidden   │ ◄───────► │ - State: [Blocked]        │
-     │ - Persisted in storage    │  Unblock  │ - Prior status preserved  │
-     └───────────────────────────┘           └───────────────────────────┘
+│                    Decentralized Federated Matrix Homeservers               │
+│                         (matrix.org, self-hosted, etc.)                     │
+└─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Room Encryption & Granular Location Privacy
-- All private carpool circles are initialized with `m.room.encryption` (`algorithm: m.megolm.v1.aes-sha2`).
-- Event payloads in encrypted rooms are wrapped in `m.room.encrypted` events.
-- **Selective Location Disclosure (US-109, US-307)**: Family address coordinates are encrypted using ephemeral session keys that are released exclusively to the driver assigned to an active commute window, preventing broad disclosure of private family home locations to general room members.
+### Key Architectural Invariants
+1. **Spaces do not cascade permissions or encryption**: Every Space (`m.space`) and child room explicitly sets its own `m.room.encryption` (`m.megolm.v1.aes-sha2`), `m.room.join_rules`, and `m.room.power_levels`.
+2. **State events are never encrypted in Megolm**: Standard Matrix (`m.megolm.v1.aes-sha2`) stores/federates state events in plaintext on homeservers. Therefore, all household and per-child PII (`org.carpool.family.profile`, `org.carpool.family_location`, `org.carpool.pii_grant`, `org.carpool.pii_revoke`) and live driver GPS (`org.carpool.location`) are sent strictly as **encrypted non-state timeline events**.
+3. **No legacy location toggles**: Legacy non-cryptographic flags (`org.carpool.location_encrypted` and `org.carpool.location_policy` / `location_privacy_enforced`) have been removed. Real Megolm E2EE, consent-gated PII grant rooms, and route-scoped GPS rooms are enforced unconditionally.
 
 ---
 
-## 6. Target Platforms & Runtime Specifications
+## 2. Matrix Space & Room Topology
 
-* **Primary Runtime**: **Flutter SDK** (Targeting Android, iOS, Web, and Desktop).
-* **UI Design Template & Material Components**: Built using Flutter **Material Design 3** (`useMaterial3: true`) with custom components (`NavigationBar`, `Card`, `Chip`, `SegmentedButton`, `EmptyStateWidget`) for consistent user experience across dark and light themes.
-* **State Management**: **Provider** (`ChangeNotifierProvider`, `Consumer`) providing reactive state distribution across screens.
-* **Database Driver**: **`sqflite`** for mobile platforms, **`sqflite_common_ffi`** for desktop and test execution, and **`sqflite_common_ffi_web`** for web browser execution.
+All Carpool Coordinator rooms are organized cleanly inside Matrix Spaces so accounts shared with Element or Cinny stay tidy and private data never leaks into shared spaces:
+
+```text
+Family Space (m.space, org.carpool.family_space, invite-only; parents PL 100, kids PL 0)
+└── Family Room (E2EE, invite-only, org.carpool.family_room)
+    ├── Encrypted Timeline: org.carpool.family.profile (members, custody schedules, addr/coords, medical notes)
+    ├── Encrypted Timeline: org.carpool.family_location (direct location from kids' own logins)
+    └── Encrypted Timeline: m.room.message (family chat)
+
+Parent-Only Grants Subspace (m.space, org.carpool.family_grants_space, invite-only; parents ONLY — kids excluded)
+├── State (non-PII): org.carpool.family_grants_space.meta (family_room_id)
+└── Outgoing PII Grant Rooms (E2EE, verified-devices-only, invite-only, org.carpool.pii_grant)
+    └── [1 per (familyRoomId, circleRoomId, driverUserId); parents PL 100 + 1 driver PL 0]
+        ├── State (non-PII): org.carpool.pii_grant.meta (family_room_id, circle_room_id, driver_user_id)
+        ├── Encrypted Timeline: org.carpool.pii_grant (per-child consented fields only)
+        └── Encrypted Timeline: org.carpool.pii_revoke (revocation signal before kick/leave)
+
+Organization / Carpool Space (m.space, org.carpool.organization, join_rules: knock — supports invite & knock)
+├── State (non-PII): org.carpool.organization (name, ical_feed_url, is_carpool_org)
+├── State (non-PII): org.carpool.schedules (state_key = schedule_id; PL >= 50)
+├── State (non-PII): org.carpool.ical_lock (state_key = schedule_id; PL 0)
+└── Carpool Circle Room(s) (m.space.child, E2EE, org.carpool.circle, join_rules: restricted -> Org Space)
+    ├── State (non-PII): org.carpool.circle.drivers (potential driver pool; PL 0)
+    ├── State (non-PII): org.carpool.org_participants (non-PII participant refs; PL 0)
+    ├── Events: org.carpool.signup, org.carpool.claim_ride, org.carpool.transfer_route, org.carpool.route
+    ├── Events: org.carpool.checkin, org.carpool.alert, org.carpool.schedule_announcement, org.carpool.urgent_alert
+    └── Events: m.room.message (circle group chat)
+
+Active Route GPS Room (E2EE, verified-devices-only, invite-only, org.carpool.route_gps_room)
+└── [1 per active (circleRoomId, scheduleId, eventTimestamp, driverUserId); driver + riding parents ONLY]
+    ├── State (non-PII): org.carpool.route_gps_room.meta
+    └── Encrypted Timeline: org.carpool.location (driver GPS + dynamic ETAs)
+```
+
+### Topology Rules & Isolation
+- **Parent-Only Grants Subspace**: Children with their own Matrix logins are invited strictly to `org.carpool.family_space` and `org.carpool.family_room` at PL 0; `CarpoolMatrixService.inviteFamilyMember()` rejects inviting non-parents to `org.carpool.family_grants_space`, `org.carpool.pii_grant`, or `org.carpool.route_gps_room`.
+- **No Space Leakage**: Outgoing `org.carpool.pii_grant` rooms and `org.carpool.route_gps_room` rooms are **never** linked as `m.space.child` of any Organization Space or Circle room.
+- **Hidden Sensitive Rooms**: `CarpoolMatrixService.isSensitiveHiddenRoom()` filters `org.carpool.pii_grant` and `org.carpool.route_gps_room` out of Circle/chat room lists and refuses chat writes/ingestion in them.
+- **Organization `knock` & `restricted` Circles**: Organization Spaces use `join_rules: knock` (supporting both direct invitations and `matrix.to` knock requests with moderator approval/rejection UI in `CirclesScreen`), while Circle child rooms use `join_rules: restricted` (`allow` pointing to the parent Organization Space).
+- **Group Chat Only**: Encrypted `m.room.message` chat is supported for Organization Spaces, Circle rooms, and Family Rooms; 1-on-1 cross-family DMs are omitted from the Carpool Coordinator UI.
+
+---
+
+## 3. Consent-Gated PII Sharing Lifecycle (Per-Child)
+
+Managed by `PiiConsentService` (`lib/services/pii_consent_service.dart`) and `PiiConsentSheet` (`lib/widgets/pii_consent_sheet.dart`):
+
+1. **Driver Volunteering Without Moderator Bottleneck**:
+   - Any Circle member may volunteer to drive (`org.carpool.signup` with `role: 'driver'`) and register in `org.carpool.circle.drivers` (writable at PL 0).
+2. **Per-Child Consent Grants**:
+   - Parents toggle disclosure **per child** and **per driver** inside a Circle for three field groups (`PiiField`):
+     - `address_coords`: `address_text`, `latitude`, `longitude`, and `custody_schedule_json`
+     - `medical_notes`: child medical/allergy instructions
+     - `emergency_contact`: emergency contact name & phone
+   - Granting creates/reuses an `invite`-only E2EE `org.carpool.pii_grant` room (`verifiedDevicesOnly: true`, `m.room.history_visibility: joined`, parents PL 100, driver PL 0).
+3. **Invite-First + Verified-Devices-Only Delivery (`GrantDeliveryState`)**:
+   - The app withholds sending `org.carpool.pii_grant` until the driver accepts the invite (`awaitingDriverJoin`) and has at least one verified unblocked device (`awaitingDriverVerification`). Once both hold, it sends the encrypted `org.carpool.pii_grant` timeline event (`active`).
+   - Editing the Family Room profile automatically triggers `syncProfileEditsToActiveGrants()` to update all active grant rooms whose consented fields changed.
+4. **Route Entry Consent Gate**:
+   - Parents cannot confirm a child onto another driver's route — and drivers cannot claim a rider request from another family — until `PiiConsentService.hasRequiredConsent()` confirms an active grant containing `address_coords` (`PiiField.addressCoords`). Otherwise, `ScheduleScreen` displays `"Parental consent required before joining this driver's route"` with a direct button to open `PiiConsentSheet`.
+5. **Driver-Side Cache Isolation (`consented_pii_cache`)**:
+   - Incoming `org.carpool.pii_grant` events received by a driver are decrypted and stored solely in `consented_pii_cache` (keyed by `(family_room_id, circle_room_id, member_id, driver_user_id)`), strictly isolated from `cached_families` and `cached_family_members`.
+6. **Revocation, Redaction & Membership Cleanup**:
+   - **Partial revocation** (removing a field or child): publishes a reduced encrypted `org.carpool.pii_grant` event and redacts all prior `org.carpool.pii_grant` events in that room.
+   - **Full revocation**: redacts all prior `org.carpool.pii_grant` events, sends encrypted `org.carpool.pii_revoke` (best-effort when verified), kicks the driver, and leaves the grant room. Subsequent re-grants always create a **fresh** grant room for clean key rotation.
+   - **Circle departure**: when a driver or family leaves/is banned from a Circle room, `CarpoolMatrixService` triggers `PiiConsentService.handleDriverLeftCircle()` / `handleFamilyLeftCircle()` to purge `consented_pii_cache` for that Circle, leave accepted grant rooms, and revoke/kick/leave outgoing grant rooms.
+   - **E2EE Caveat**: Once a driver's verified device has decrypted PII while consent was active, Carpool Coordinator can redact server events, stop future updates, and purge its own local cache, but no E2EE system can erase screenshots or copies saved by a modified client.
+
+---
+
+## 4. Scoped Active Route GPS Rooms & Dynamic ETAs
+
+Managed by `ActiveRouteRoomService` (`lib/services/active_route_room_service.dart`), `ActiveDriveOutbox` (`lib/services/active_drive_outbox.dart`), `BackgroundStreamingService` (`lib/services/background_streaming_service.dart`), and `RouteOptimizerService` (`lib/services/route_optimizer_service.dart`):
+
+1. **Client-Side TSP Route & Dynamic ETAs**:
+   - `RouteOptimizerService` solves pickup order via a greedy nearest-neighbor Traveling Salesperson Problem (TSP) heuristic using Haversine distances, resolving per-weekday custody addresses (`custody_schedule_json`) in UTC from own-family data or `consented_pii_cache`.
+2. **Scoped GPS Room (`org.carpool.route_gps_room`)**:
+   - Starting Active Drive mode (`startRouteRoom`) creates an `invite`-only, E2EE, `verifiedDevicesOnly: true` room inviting **only** the parents of confirmed riders on that `(circleRoomId, scheduleId, eventTimestamp)` route.
+   - Encrypted `org.carpool.location` events (coordinates + dynamic `eta_updates`) are sent solely to that route room — never to the Circle room.
+   - Departing riders' parents can be removed (`removeRiderFromRoute` kicks them), and `completeRoute()` deactivates the route room, clears its outbox entries, and leaves the room.
+3. **Active Drive Dead-Zone Outbox (US-207)**:
+   - On connectivity loss during Active Drive, `ActiveDriveOutbox` queues `org.carpool.location` (for the route room) and `org.carpool.checkin` / `org.carpool.alert` (for the Circle room) in `cached_pending_events` (`room_id`, `schedule_id`, `event_type`, `payload_json`) and flushes FIFO on `gateway.syncCompleted` using each row's `id` as its idempotent `txnId`.
+4. **GPS Sensor Status *(Deferred)***:
+   - `BackgroundStreamingService` currently simulates coordinate drift on a `Timer`; integration of a real device GPS plugin (e.g., `geolocator`) is deferred.
+
+---
+
+## 5. Storage Split & Platform Initialization
+
+Carpool Coordinator separates Matrix protocol/crypto persistence from derived UI caches:
+
+| Store | Engine | Owns |
+| :--- | :--- | :--- |
+| **`MatrixSdkDatabase`** (`package:matrix`) | `sqflite` (`<ApplicationSupportDirectory>/matrix_sdk.db`) on native; `IndexedDB` on Web | Matrix session, Spaces, rooms, timelines, account data (`org.carpool.user_settings`), Olm/Megolm keys, cross-signing trust, Key Backup state, SAS verification state |
+| **`DatabaseService`** (`lib/services/database_service.dart`) | `sqflite` (native) / `sqflite_common_ffi` (desktop/tests) / `sqflite_common_ffi_web` (Web) | Derived caches (`cached_families`, `cached_family_members`, `cached_organizations`, `cached_carpool_circles`, `cached_org_participants`, `cached_schedules`, `local_ical_events`, `cached_signups`, `cached_attendance_records`, `cached_announcements`, `cached_routes`, `cached_chat_messages`, `local_settings`), Active Drive outbox (`cached_pending_events`), and driver-isolated **`consented_pii_cache`** |
+
+- **Not Encrypted at Rest / Not a Full Mirror**: `DatabaseService` stores unencrypted SQLite caches for UI queries, `consented_pii_cache`, and Active Drive dead-zone queueing (SQLCipher is **not** implemented). Authoritative Matrix rooms, timelines, and E2EE keys reside in `MatrixSdkDatabase` and on the homeserver.
+- **No `dart:io` in Shared Code**: `MatrixClientFactory` uses conditional imports (`matrix_client_factory_native.dart` vs `matrix_client_factory_web.dart`), and `SsoRedirectHelper` abstracts SSO callbacks so shared code remains compatible with Android, Web, and future Apple targets.
+
+---
+
+## 6. iCal Sync (Mobile & Web)
+
+1. **Web `.ics` File Upload & On-Demand URL Sync**:
+   - `CirclesScreen` supports picking a local `.ics` file (`file_picker ^13.6.3`) and importing it via `CarpoolMatrixService.importIcsContent()`, avoiding browser CORS limitations.
+   - `syncIcalUrlOnDemand()` attempts an HTTP GET and throws `IcalCorsBlockedException` on CORS/HTTP failure, prompting Web users with a dialog to upload a downloaded `.ics` file or sync from mobile.
+   - When the user has Org Space power level ≥ 50, imported events are published to `org.carpool.schedules` (`state_key = schedule_id`) and propagate live to all Org members via `/sync`.
+2. **Distributed iCal Lock (`org.carpool.ical_lock`) & Deferred Scheduler**:
+   - `shouldSyncIcalFeed` and `recordIcalFeedSynced` implement the `org.carpool.ical_lock` state protocol (`PL 0`) to avoid redundant fetches across devices.
+   - `IcalParserService` parses `VEVENT` blocks (`UID`, `SUMMARY`, `DTSTART`, `DTEND`) and expands `RRULE:FREQ=WEEKLY` (honoring `COUNT=` or capping unbounded series at 4 occurrences). General `RRULE` rules (`DAILY`, `MONTHLY`, `BYDAY`, `EXDATE`) and native OS background scheduling (`workmanager` / `BGTaskScheduler`) remain deferred.
+
+---
+
+## 7. Matrix E2EE, SSSS, Key Backup & Verification
+
+Managed by `MatrixVerificationService` and `SdkMatrixGateway` over `matrix ^21.0.0` + `flutter_vodozemac` / `vodozemac`:
+
+```text
+Login / Session Restore (MatrixSessionService)
+  └─> MatrixClientFactory (createMatrixClient: ShareKeysWith.crossVerifiedIfEnabled)
+        ├─> Unverified Session Warning Banner in SettingsScreen
+        ├─> Security Key Modal (48-char Base58 Recovery Key or Passphrase)
+        │     └─> unlockSsssAndRestoreBackup()
+        │           ├─> Handles SSSS keys with or without optional iv/mac
+        │           ├─> Restores m.megolm_backup.v1 via encryption.keyManager.loadAllKeys()
+        │           └─> Refreshes SDK cross-signing trust
+        ├─> Interactive Emoji (SAS) Verification
+        │     └─> startEmojiVerification / confirmEmojiMatch / cancelVerification
+        └─> Device Management (SettingsScreen)
+              ├─> Trust state derived strictly from SDK DeviceKeys (Verified / Unverified / Blocked)
+              ├─> Block Device -> DeviceKeys.setBlocked(true) (stops Megolm key sharing)
+              └─> Sign Out Device -> client.deleteDevice (current device triggers full purge & logout)
+```
+
+---
+
+## 8. Target Platforms & Runtime Specifications
+
+* **Phase 1 Supported Platforms**: **Android** (`android/`) and **Web** (`web/`, with `sqlite3.wasm`/`sqflite_sw.js` and CI-packaged Vodozemac WASM in `web/pkg/`).
+* **Deferred Platforms**: Apple platform scaffolding (`ios/`, `macos/`) is not yet generated; shared Dart services contain zero `dart:io` imports and use `flutter_vodozemac` (SPM-ready) and `SsoRedirectHelper` to stay Apple-ready.
+* **UI & State Management**: Material Design 3 (`useMaterial3: true`) with Light and Dark themes only, reactive via `provider` (`MultiProvider`).
+* **Deferred Infrastructure**: Background OS push notifications (FCM/APNs push gateway such as Sygnal or UnifiedPush) are deferred out of Phase 1.
