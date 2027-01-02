@@ -1,7 +1,9 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import '../services/matrix_service.dart';
+
+import '../services/matrix_session_service.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -14,7 +16,8 @@ class _LoginScreenState extends State<LoginScreen> {
   final _usernameController = TextEditingController();
   final _passwordController = TextEditingController();
   final _homeserverController = TextEditingController(text: 'https://matrix.org');
-  final _deviceNameController = TextEditingController(text: 'Carpool Coordinator App');
+  final _deviceNameController =
+      TextEditingController(text: 'Carpool Coordinator App');
 
   bool _isCustomHomeserver = false;
   bool _obscurePassword = true;
@@ -29,6 +32,9 @@ class _LoginScreenState extends State<LoginScreen> {
     super.initState();
     _usernameController.addListener(_onUsernameChanged);
     _homeserverController.addListener(_onHomeserverChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _checkPendingSsoCallbackToken();
+    });
   }
 
   @override
@@ -43,15 +49,48 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
+  Future<void> _checkPendingSsoCallbackToken() async {
+    if (!mounted) return;
+    final sessionService =
+        Provider.of<MatrixSessionService>(context, listen: false);
+    final callbackToken =
+        sessionService.ssoRedirectHelper.extractLoginToken(Uri.base);
+    if (callbackToken == null || callbackToken.isEmpty) return;
+
+    setState(() => _isLoading = true);
+    try {
+      await sessionService.loginWithToken(
+        callbackToken,
+        homeserverUrl: sessionService.homeserver,
+        initialDeviceDisplayName: _deviceNameController.text.trim(),
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'SSO login failed: ${e.toString().replaceAll('Exception: ', '')}',
+            ),
+            backgroundColor: Colors.red.shade700,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
   void _onUsernameChanged() {
     final text = _usernameController.text;
     if (text.startsWith('@') && text.contains(':')) {
-      final matrixService = Provider.of<MatrixService>(context, listen: false);
-      final domain = matrixService.parseHomeserverDomain(text);
+      final sessionService =
+          Provider.of<MatrixSessionService>(context, listen: false);
+      final domain = sessionService.parseHomeserverDomain(text);
       if (domain != null) {
-        final currentClean = _homeserverController.text.replaceFirst(RegExp(r'^https?://'), '');
+        final currentClean =
+            _homeserverController.text.replaceFirst(RegExp(r'^https?://'), '');
         if (domain != currentClean) {
-          final isCustom = (domain != 'matrix.org');
+          final isCustom = domain != 'matrix.org';
           setState(() {
             _homeserverController.text = 'https://$domain';
             _isCustomHomeserver = isCustom;
@@ -75,21 +114,32 @@ class _LoginScreenState extends State<LoginScreen> {
   void _debounceCheckFlows() {
     _debounceTimer?.cancel();
     _debounceTimer = Timer(const Duration(milliseconds: 500), () async {
-      final matrixService = Provider.of<MatrixService>(context, listen: false);
-      if (matrixService.isOffline) return;
+      if (!mounted) return;
+      final sessionService =
+          Provider.of<MatrixSessionService>(context, listen: false);
 
       final hsUrl = _homeserverController.text.trim();
       if (hsUrl.isEmpty) {
-        if (mounted) setState(() => _homeserverFlowStatus = null);
+        setState(() => _homeserverFlowStatus = null);
         return;
       }
 
       try {
-        final flowsData = await matrixService.getLoginFlows(homeserverUrl: hsUrl);
-        if (!mounted || !_isCustomHomeserver || _homeserverController.text.trim() != hsUrl) return;
+        final discoveredUrl = await sessionService.discoverHomeserver(hsUrl);
+        final flowsData =
+            await sessionService.getLoginFlows(homeserverUrl: discoveredUrl);
+        if (!mounted ||
+            !_isCustomHomeserver ||
+            _homeserverController.text.trim() != hsUrl) {
+          return;
+        }
         final flows = (flowsData['flows'] as List<dynamic>?) ?? [];
-        final hasPassword = flows.any((f) => f is Map<String, dynamic> && f['type'] == 'm.login.password');
-        final hasSso = flows.any((f) => f is Map<String, dynamic> && f['type'] == 'm.login.sso');
+        final hasPassword = flows.any(
+          (f) => f is Map<String, dynamic> && f['type'] == 'm.login.password',
+        );
+        final hasSso = flows.any(
+          (f) => f is Map<String, dynamic> && f['type'] == 'm.login.sso',
+        );
 
         String status;
         if (hasPassword && hasSso) {
@@ -112,7 +162,9 @@ class _LoginScreenState extends State<LoginScreen> {
   Future<void> _handleLogin() async {
     final username = _usernameController.text.trim();
     final password = _passwordController.text;
-    final homeserver = _isCustomHomeserver ? _homeserverController.text.trim() : 'https://matrix.org';
+    final homeserver = _isCustomHomeserver
+        ? _homeserverController.text.trim()
+        : 'https://matrix.org';
 
     if (username.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -127,21 +179,25 @@ class _LoginScreenState extends State<LoginScreen> {
       return;
     }
 
-    final matrixService = Provider.of<MatrixService>(context, listen: false);
+    final sessionService =
+        Provider.of<MatrixSessionService>(context, listen: false);
     setState(() => _isLoading = true);
 
     try {
-      await matrixService.login(
+      final discoveredUrl = await sessionService.discoverHomeserver(homeserver);
+      await sessionService.login(
         username,
         password,
-        homeserverUrl: homeserver,
+        homeserverUrl: discoveredUrl,
         initialDeviceDisplayName: _deviceNameController.text.trim(),
       );
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Login failed: ${e.toString().replaceAll('Exception: ', '')}'),
+            content: Text(
+              'Login failed: ${e.toString().replaceAll('Exception: ', '')}',
+            ),
             backgroundColor: Colors.red.shade700,
           ),
         );
@@ -152,12 +208,17 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<void> _handleSSOLogin() async {
-    final matrixService = Provider.of<MatrixService>(context, listen: false);
-    final homeserver = _isCustomHomeserver ? _homeserverController.text.trim() : 'https://matrix.org';
+    final sessionService =
+        Provider.of<MatrixSessionService>(context, listen: false);
+    final homeserver = _isCustomHomeserver
+        ? _homeserverController.text.trim()
+        : 'https://matrix.org';
     setState(() => _isLoading = true);
 
     try {
-      final flowsData = await matrixService.getLoginFlows(homeserverUrl: homeserver);
+      final discoveredUrl = await sessionService.discoverHomeserver(homeserver);
+      final flowsData =
+          await sessionService.getLoginFlows(homeserverUrl: discoveredUrl);
       final List<dynamic> flows = flowsData['flows'] ?? [];
 
       Map<String, dynamic>? ssoFlow;
@@ -168,16 +229,21 @@ class _LoginScreenState extends State<LoginScreen> {
         }
       }
 
-      if (!matrixService.isOffline && ssoFlow == null) {
+      if (ssoFlow == null) {
         if (!mounted) return;
         setState(() => _isLoading = false);
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('SSO is not available or supported by this homeserver.')),
+          const SnackBar(
+            content: Text(
+              'SSO is not available or supported by this homeserver.',
+            ),
+          ),
         );
         return;
       }
 
-      final List<dynamic> identityProviders = ssoFlow?['identity_providers'] ?? [];
+      final List<dynamic> identityProviders =
+          ssoFlow['identity_providers'] ?? [];
 
       if (!mounted) return;
       setState(() => _isLoading = false);
@@ -186,24 +252,26 @@ class _LoginScreenState extends State<LoginScreen> {
         context: context,
         builder: (dialogCtx) => _SsoLoginDialog(
           identityProviders: identityProviders,
-          homeserver: homeserver,
-          matrixService: matrixService,
+          homeserver: discoveredUrl,
+          sessionService: sessionService,
         ),
       );
 
       if (token != null && token.trim().isNotEmpty) {
         setState(() => _isLoading = true);
         try {
-          await matrixService.loginWithToken(
+          await sessionService.loginWithToken(
             token.trim(),
-            homeserverUrl: homeserver,
+            homeserverUrl: discoveredUrl,
             initialDeviceDisplayName: _deviceNameController.text.trim(),
           );
         } catch (e) {
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
-                content: Text('SSO login failed: ${e.toString().replaceAll('Exception: ', '')}'),
+                content: Text(
+                  'SSO login failed: ${e.toString().replaceAll('Exception: ', '')}',
+                ),
                 backgroundColor: Colors.red.shade700,
               ),
             );
@@ -236,15 +304,20 @@ class _LoginScreenState extends State<LoginScreen> {
               constraints: const BoxConstraints(maxWidth: 440),
               child: Card(
                 elevation: 2,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                ),
                 child: Padding(
                   padding: const EdgeInsets.all(28.0),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      // Header
-                      Icon(Icons.directions_car, size: 48, color: theme.colorScheme.primary),
+                      Icon(
+                        Icons.directions_car,
+                        size: 48,
+                        color: theme.colorScheme.primary,
+                      ),
                       const SizedBox(height: 12),
                       Text(
                         'Carpool Coordinator',
@@ -263,8 +336,12 @@ class _LoginScreenState extends State<LoginScreen> {
                       ),
                       const SizedBox(height: 24),
 
-                      // Homeserver Selector
-                      Text('Homeserver', style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.bold)),
+                      Text(
+                        'Homeserver',
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
                       const SizedBox(height: 6),
                       Row(
                         children: [
@@ -277,7 +354,8 @@ class _LoginScreenState extends State<LoginScreen> {
                                   _debounceTimer?.cancel();
                                   setState(() {
                                     _isCustomHomeserver = false;
-                                    _homeserverController.text = 'https://matrix.org';
+                                    _homeserverController.text =
+                                        'https://matrix.org';
                                     _homeserverFlowStatus = null;
                                   });
                                 }
@@ -319,9 +397,10 @@ class _LoginScreenState extends State<LoginScreen> {
                                     ? Icons.error_outline
                                     : Icons.check_circle_outline,
                                 size: 16,
-                                color: _homeserverFlowStatus == 'Server unreachable'
-                                    ? theme.colorScheme.error
-                                    : Colors.green,
+                                color:
+                                    _homeserverFlowStatus == 'Server unreachable'
+                                        ? theme.colorScheme.error
+                                        : Colors.green,
                               ),
                               const SizedBox(width: 6),
                               Expanded(
@@ -329,7 +408,8 @@ class _LoginScreenState extends State<LoginScreen> {
                                   _homeserverFlowStatus!,
                                   style: TextStyle(
                                     fontSize: 12,
-                                    color: _homeserverFlowStatus == 'Server unreachable'
+                                    color: _homeserverFlowStatus ==
+                                            'Server unreachable'
                                         ? theme.colorScheme.error
                                         : theme.colorScheme.onSurfaceVariant,
                                   ),
@@ -341,7 +421,6 @@ class _LoginScreenState extends State<LoginScreen> {
                       ],
                       const SizedBox(height: 16),
 
-                      // Username or Matrix ID
                       TextField(
                         controller: _usernameController,
                         decoration: const InputDecoration(
@@ -354,7 +433,6 @@ class _LoginScreenState extends State<LoginScreen> {
                       ),
                       const SizedBox(height: 16),
 
-                      // Password with Show/Hide toggle
                       TextField(
                         controller: _passwordController,
                         obscureText: _obscurePassword,
@@ -363,21 +441,29 @@ class _LoginScreenState extends State<LoginScreen> {
                           border: const OutlineInputBorder(),
                           prefixIcon: const Icon(Icons.lock_outline),
                           suffixIcon: IconButton(
-                            icon: Icon(_obscurePassword ? Icons.visibility_off : Icons.visibility),
-                            onPressed: () => setState(() => _obscurePassword = !_obscurePassword),
+                            icon: Icon(
+                              _obscurePassword
+                                  ? Icons.visibility_off
+                                  : Icons.visibility,
+                            ),
+                            onPressed: () => setState(
+                              () => _obscurePassword = !_obscurePassword,
+                            ),
                           ),
                         ),
                         onSubmitted: (_) => _handleLogin(),
                       ),
                       const SizedBox(height: 12),
 
-                      // Advanced Settings (Device Display Name)
                       InkWell(
-                        onTap: () => setState(() => _showAdvanced = !_showAdvanced),
+                        onTap: () =>
+                            setState(() => _showAdvanced = !_showAdvanced),
                         child: Row(
                           children: [
                             Icon(
-                              _showAdvanced ? Icons.expand_less : Icons.expand_more,
+                              _showAdvanced
+                                  ? Icons.expand_less
+                                  : Icons.expand_more,
                               size: 18,
                               color: theme.colorScheme.onSurfaceVariant,
                             ),
@@ -400,38 +486,45 @@ class _LoginScreenState extends State<LoginScreen> {
                             labelText: 'Device Display Name',
                             border: OutlineInputBorder(),
                             prefixIcon: Icon(Icons.devices),
-                            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            contentPadding: EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
                           ),
                         ),
                       ],
                       const SizedBox(height: 24),
 
-                      // Submit Login Button
                       ElevatedButton.icon(
                         onPressed: _isLoading ? null : _handleLogin,
                         icon: _isLoading
                             ? const SizedBox(
                                 width: 18,
                                 height: 18,
-                                child: CircularProgressIndicator(strokeWidth: 2),
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
                               )
                             : const Icon(Icons.login),
                         label: const Text('Sign In with Matrix'),
                         style: ElevatedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(vertical: 14),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
                         ),
                       ),
                       const SizedBox(height: 12),
 
-                      // SSO Option
                       OutlinedButton.icon(
                         onPressed: _isLoading ? null : _handleSSOLogin,
                         icon: const Icon(Icons.security, size: 18),
                         label: const Text('Single Sign-On (SSO / OIDC)'),
                         style: OutlinedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(vertical: 14),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
                         ),
                       ),
                     ],
@@ -449,12 +542,12 @@ class _LoginScreenState extends State<LoginScreen> {
 class _SsoLoginDialog extends StatefulWidget {
   final List<dynamic> identityProviders;
   final String homeserver;
-  final MatrixService matrixService;
+  final MatrixSessionService sessionService;
 
   const _SsoLoginDialog({
     required this.identityProviders,
     required this.homeserver,
-    required this.matrixService,
+    required this.sessionService,
   });
 
   @override
@@ -482,14 +575,30 @@ class _SsoLoginDialogState extends State<_SsoLoginDialog> {
     });
   }
 
+  String _extractToken(String rawInput) {
+    final trimmed = rawInput.trim();
+    if (trimmed.isEmpty) return '';
+    final parsed = Uri.tryParse(trimmed);
+    if (parsed != null &&
+        (parsed.scheme == 'http' ||
+            parsed.scheme == 'https' ||
+            parsed.queryParameters.containsKey('loginToken'))) {
+      final extracted =
+          widget.sessionService.ssoRedirectHelper.extractLoginToken(parsed);
+      if (extracted != null) return extracted;
+    }
+    return trimmed;
+  }
+
   @override
   Widget build(BuildContext context) {
-    final redirectUrl = widget.matrixService.getSsoRedirectUrl(
+    final redirectUrl = widget.sessionService.getSsoRedirectUrl(
       homeserverUrl: widget.homeserver,
       idpId: _selectedIdpId,
     );
 
-    final showTokenField = widget.identityProviders.isEmpty || _selectedIdpId != null;
+    final showTokenField =
+        widget.identityProviders.isEmpty || _selectedIdpId != null;
 
     return AlertDialog(
       title: const Row(
@@ -505,7 +614,7 @@ class _SsoLoginDialogState extends State<_SsoLoginDialog> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             const Text(
-              'Authenticate via your identity provider, then provide the returned login token.',
+              'Authenticate via your identity provider, then provide the returned login token or callback URL.',
               style: TextStyle(fontSize: 13),
             ),
             const SizedBox(height: 16),
@@ -518,23 +627,34 @@ class _SsoLoginDialogState extends State<_SsoLoginDialog> {
               for (final idp in widget.identityProviders)
                 Builder(builder: (btnCtx) {
                   final id = idp['id'] as String?;
-                  final name = (idp['name'] as String?) ?? id ?? 'SSO Provider';
+                  final name =
+                      (idp['name'] as String?) ?? id ?? 'SSO Provider';
                   final isSelected = _selectedIdpId == id;
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 8.0),
                     child: OutlinedButton.icon(
                       onPressed: () => _onIdpSelected(id),
                       icon: Icon(
-                        isSelected ? Icons.check_circle : Icons.account_circle_outlined,
+                        isSelected
+                            ? Icons.check_circle
+                            : Icons.account_circle_outlined,
                         size: 18,
-                        color: isSelected ? Theme.of(context).colorScheme.primary : null,
+                        color: isSelected
+                            ? Theme.of(context).colorScheme.primary
+                            : null,
                       ),
                       label: Text(name),
                       style: OutlinedButton.styleFrom(
                         alignment: Alignment.centerLeft,
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 12,
+                        ),
                         backgroundColor: isSelected
-                            ? Theme.of(context).colorScheme.primaryContainer.withValues(alpha: 0.3)
+                            ? Theme.of(context)
+                                .colorScheme
+                                .primaryContainer
+                                .withValues(alpha: 0.3)
                             : null,
                         side: BorderSide(
                           color: isSelected
@@ -554,16 +674,22 @@ class _SsoLoginDialogState extends State<_SsoLoginDialog> {
               Container(
                 padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
-                  color: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
+                  color: Theme.of(context)
+                      .colorScheme
+                      .surfaceContainerHighest
+                      .withValues(alpha: 0.4),
                   borderRadius: BorderRadius.circular(6),
                 ),
                 child: SelectableText(
                   redirectUrl,
-                  style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.primary),
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
                 ),
               ),
               const SizedBox(height: 16),
-              const Text('2. Paste your Login Token:'),
+              const Text('2. Paste your Login Token or callback URL:'),
               const SizedBox(height: 6),
               TextField(
                 controller: _tokenController,
@@ -584,22 +710,24 @@ class _SsoLoginDialogState extends State<_SsoLoginDialog> {
           child: const Text('Cancel'),
         ),
         ElevatedButton(
-          onPressed: (widget.identityProviders.isNotEmpty && _selectedIdpId == null)
-              ? null
-              : () {
-                  final token = _tokenController.text.trim();
-                  if (token.isEmpty) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Please enter a valid SSO token')),
-                    );
-                    return;
-                  }
-                  Navigator.pop(context, token);
-                },
+          onPressed:
+              (widget.identityProviders.isNotEmpty && _selectedIdpId == null)
+                  ? null
+                  : () {
+                      final token = _extractToken(_tokenController.text);
+                      if (token.isEmpty) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('Please enter a valid SSO token'),
+                          ),
+                        );
+                        return;
+                      }
+                      Navigator.pop(context, token);
+                    },
           child: const Text('Sign In with Token'),
         ),
       ],
     );
   }
 }
-

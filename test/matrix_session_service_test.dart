@@ -158,7 +158,7 @@ void main() {
       expect(sessionService.userId, equals('@alice:example.org'));
       expect(sessionService.homeserver, equals('https://matrix.example.org'));
       expect(sessionService.deviceId, isNotEmpty);
-      expect(sessionService.deviceId.startsWith('OFFLINE_DEVICE_'), isFalse);
+      expect(sessionService.deviceId, matches(RegExp(r'^DEV_\d+$')));
       expect(sessionService.themeMode, equals('dark'));
       expect(sessionService.notificationSound, equals('Chime'));
       expect(await dbService.getSetting('theme_mode'), equals('dark'));
@@ -185,7 +185,7 @@ void main() {
 
       expect(sessionService.isLoggedIn, isTrue);
       expect(sessionService.userId, equals('@bob:example.org'));
-      expect(sessionService.deviceId.startsWith('OFFLINE_DEVICE_'), isFalse);
+      expect(sessionService.deviceId, matches(RegExp(r'^DEV_\d+$')));
       expect(sessionService.themeMode, equals('dark'));
       expect(sessionService.notificationSound, equals('Mute'));
     });

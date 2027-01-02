@@ -1,10 +1,16 @@
+import 'dart:convert';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../services/database_service.dart';
-import '../services/matrix_service.dart';
 import '../models/models.dart';
+import '../services/carpool_matrix_service.dart';
+import '../services/database_service.dart';
+import '../services/matrix_gateway.dart';
+import '../services/matrix_session_service.dart';
 import '../widgets/empty_state_widget.dart';
+import '../widgets/pii_consent_sheet.dart';
 
 class CirclesScreen extends StatefulWidget {
   const CirclesScreen({super.key});
@@ -32,8 +38,11 @@ class _CirclesScreenState extends State<CirclesScreen> {
   List<FamilyMember> _allFamilyMembers = [];
   List<OrganizationParticipant> _orgParticipants = [];
   List<ChatMessage> _chatMessages = [];
+  List<KnockRequest> _pendingKnocks = [];
+  String? _familyRoomId;
 
   bool _isLoading = true;
+  bool _isSyncingIcal = false;
 
   @override
   void initState() {
@@ -41,25 +50,56 @@ class _CirclesScreenState extends State<CirclesScreen> {
     _loadData();
   }
 
+  @override
+  void dispose() {
+    _orgNameController.dispose();
+    _orgIcalController.dispose();
+    _circleNameController.dispose();
+    _circleAddressController.dispose();
+    _inviteController.dispose();
+    _chatMessageController.dispose();
+    super.dispose();
+  }
+
+  String _orgSpaceId(Organization org) =>
+      org.matrixSpaceId.isNotEmpty ? org.matrixSpaceId : org.orgId;
+
+  String _circleRoomId(CarpoolCircle circle) =>
+      circle.matrixRoomId.isNotEmpty ? circle.matrixRoomId : circle.circleId;
+
   Future<void> _loadData() async {
     final db = Provider.of<DatabaseService>(context, listen: false);
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
 
     final orgs = await db.getOrganizations();
     final familyMembers = await db.getAllFamilyMembers();
+    var familyRoomId = carpool.activeFamilyRoomId;
+    if (familyRoomId == null || familyRoomId.isEmpty) {
+      final families = await db.getAllFamilies();
+      if (families.isNotEmpty) {
+        familyRoomId = families.first.familyRoomId;
+      }
+    }
 
     if (mounted) {
       setState(() {
         _organizations = orgs;
         _allFamilyMembers = familyMembers;
+        _familyRoomId = familyRoomId;
 
         if (_organizations.isNotEmpty) {
-          _selectedOrg = _selectedOrg != null && _organizations.any((o) => o.orgId == _selectedOrg!.orgId)
+          _selectedOrg = _selectedOrg != null &&
+                  _organizations.any((o) => o.orgId == _selectedOrg!.orgId)
               ? _organizations.firstWhere((o) => o.orgId == _selectedOrg!.orgId)
               : _organizations.first;
           _orgIcalController.text = _selectedOrg!.icalFeedUrl;
         } else {
           _selectedOrg = null;
           _orgIcalController.clear();
+          _carpoolCircles = [];
+          _selectedCircle = null;
+          _pendingKnocks = [];
+          _chatMessages = [];
         }
         _isLoading = false;
       });
@@ -72,32 +112,67 @@ class _CirclesScreenState extends State<CirclesScreen> {
 
   Future<void> _loadOrgDetails(String orgId) async {
     final db = Provider.of<DatabaseService>(context, listen: false);
-    final circles = await db.getCarpoolCircles(orgId);
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+
+    final rawCircles = await db.getCarpoolCircles(orgId);
+    final visibleCircles = <CarpoolCircle>[];
+    for (final circle in rawCircles) {
+      final hidden = await carpool.isSensitiveHiddenRoom(_circleRoomId(circle));
+      if (!hidden) {
+        visibleCircles.add(circle);
+      }
+    }
+
     final participants = await db.getOrgParticipants(orgId);
+
+    final org = _organizations.where((o) => o.orgId == orgId).firstOrNull;
+    List<KnockRequest> knocks = [];
+    if (org != null) {
+      try {
+        knocks = await carpool.listPendingKnocks(_orgSpaceId(org));
+      } catch (e) {
+        debugPrint('Error loading pending knocks for $orgId: $e');
+      }
+    }
 
     if (mounted) {
       setState(() {
-        _carpoolCircles = circles;
+        _carpoolCircles = visibleCircles;
         _orgParticipants = participants;
+        _pendingKnocks = knocks;
 
         if (_carpoolCircles.isNotEmpty) {
-          _selectedCircle = _selectedCircle != null && _carpoolCircles.any((c) => c.circleId == _selectedCircle!.circleId)
-              ? _carpoolCircles.firstWhere((c) => c.circleId == _selectedCircle!.circleId)
+          _selectedCircle = _selectedCircle != null &&
+                  _carpoolCircles
+                      .any((c) => c.circleId == _selectedCircle!.circleId)
+              ? _carpoolCircles
+                  .firstWhere((c) => c.circleId == _selectedCircle!.circleId)
               : _carpoolCircles.first;
         } else {
           _selectedCircle = null;
         }
       });
 
-      final activeRoomId = _selectedCircle?.circleId ?? _selectedOrg?.orgId ?? '';
+      final activeRoomId = _selectedCircle != null
+          ? _circleRoomId(_selectedCircle!)
+          : (org != null ? _orgSpaceId(org) : '');
       if (activeRoomId.isNotEmpty) {
         await _loadChatMessages(activeRoomId);
+      } else {
+        setState(() => _chatMessages = []);
       }
     }
   }
 
   Future<void> _loadChatMessages(String roomId) async {
     final db = Provider.of<DatabaseService>(context, listen: false);
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+    if (await carpool.isSensitiveHiddenRoom(roomId)) {
+      if (mounted) {
+        setState(() => _chatMessages = []);
+      }
+      return;
+    }
     final msgs = await db.getChatMessages(roomId);
     if (mounted) {
       setState(() {
@@ -106,13 +181,13 @@ class _CirclesScreenState extends State<CirclesScreen> {
     }
   }
 
-  void _handleCreateOrg() async {
+  Future<void> _handleCreateOrg() async {
     final name = _orgNameController.text.trim();
     if (name.isEmpty) return;
 
-    final matrix = Provider.of<MatrixService>(context, listen: false);
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
     try {
-      final org = await matrix.createOrganization(
+      final org = await carpool.createOrganization(
         name,
         _orgIcalController.text.trim(),
       );
@@ -134,15 +209,15 @@ class _CirclesScreenState extends State<CirclesScreen> {
     }
   }
 
-  void _handleCreateCircle() async {
+  Future<void> _handleCreateCircle() async {
     if (_selectedOrg == null) return;
     final name = _circleNameController.text.trim();
     if (name.isEmpty) return;
 
-    final matrix = Provider.of<MatrixService>(context, listen: false);
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
     try {
-      final circle = await matrix.createCircleForOrg(
-        _selectedOrg!.orgId,
+      final circle = await carpool.createCircleForOrg(
+        _orgSpaceId(_selectedOrg!),
         name,
         _circleAddressController.text.trim(),
       );
@@ -165,48 +240,109 @@ class _CirclesScreenState extends State<CirclesScreen> {
     }
   }
 
-  void _handleToggleParticipant(String memberId) async {
+  Future<void> _handleRegisterAsDriver() async {
+    final circle = _selectedCircle;
+    if (circle == null) return;
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+    final session = Provider.of<MatrixSessionService>(context, listen: false);
+
+    try {
+      await carpool.registerPotentialDriver(
+        _circleRoomId(circle),
+        session.userId,
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Registered ${session.userId} as a potential driver in ${circle.name}.',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to register driver: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _handleToggleParticipant(String memberId) async {
     if (_selectedOrg == null) return;
     final db = Provider.of<DatabaseService>(context, listen: false);
-    final matrix = Provider.of<MatrixService>(context, listen: false);
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+
+    final circleRoomId =
+        _selectedCircle != null ? _circleRoomId(_selectedCircle!) : '';
 
     final isParticipant = _orgParticipants.any((p) => p.memberId == memberId);
     if (isParticipant) {
       await db.deleteOrgParticipant(_selectedOrg!.orgId, memberId);
     } else {
-      await db.insertOrgParticipant(OrganizationParticipant(
-        id: '${_selectedOrg!.orgId}_$memberId',
-        orgId: _selectedOrg!.orgId,
-        memberId: memberId,
-        circleId: _selectedCircle?.circleId ?? '',
-      ));
+      await db.insertOrgParticipant(
+        OrganizationParticipant(
+          id: '${_selectedOrg!.orgId}_$memberId',
+          orgId: _selectedOrg!.orgId,
+          memberId: memberId,
+          circleId: _selectedCircle?.circleId ?? '',
+          circleRoomId: circleRoomId,
+        ),
+      );
     }
 
     final updated = await db.getOrgParticipants(_selectedOrg!.orgId);
-    await matrix.publishOrgParticipants(_selectedOrg!.orgId, updated);
+    if (circleRoomId.isNotEmpty) {
+      await carpool.publishOrgParticipants(
+        circleRoomId: circleRoomId,
+        scheduleId: _selectedOrg!.orgId,
+        participants: updated,
+      );
+    }
     await _loadOrgDetails(_selectedOrg!.orgId);
   }
 
-  void _handleSendChatMessage() async {
+  Future<void> _handleSendChatMessage() async {
     final text = _chatMessageController.text.trim();
-    final roomId = _selectedCircle?.circleId ?? _selectedOrg?.orgId ?? '';
+    final roomId = _selectedCircle != null
+        ? _circleRoomId(_selectedCircle!)
+        : (_selectedOrg != null ? _orgSpaceId(_selectedOrg!) : '');
     if (text.isEmpty || roomId.isEmpty) return;
 
-    final matrix = Provider.of<MatrixService>(context, listen: false);
-    final senderName = matrix.username.isNotEmpty ? matrix.username : 'Family Admin';
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+    final session = Provider.of<MatrixSessionService>(context, listen: false);
+    final senderName =
+        session.userId.isNotEmpty ? session.userId : 'Family Admin';
 
-    await matrix.sendChatMessage(roomId, text, senderName);
-    _chatMessageController.clear();
-    await _loadChatMessages(roomId);
+    try {
+      await carpool.sendChatMessage(
+        roomId: roomId,
+        content: text,
+        senderName: senderName,
+        scheduleId: _selectedOrg?.orgId,
+      );
+      _chatMessageController.clear();
+      await _loadChatMessages(roomId);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not send message: $e')),
+        );
+      }
+    }
   }
 
   void _handleShareOnboarding() {
-    final roomId = _selectedCircle?.circleId ?? _selectedOrg?.orgId ?? '';
-    final roomTitle = _selectedCircle?.name ?? _selectedOrg?.name ?? 'Carpool Group';
+    final roomId = _selectedCircle != null
+        ? _circleRoomId(_selectedCircle!)
+        : (_selectedOrg != null ? _orgSpaceId(_selectedOrg!) : '');
+    final roomTitle =
+        _selectedCircle?.name ?? _selectedOrg?.name ?? 'Carpool Group';
     if (roomId.isEmpty) return;
 
-    final matrix = Provider.of<MatrixService>(context, listen: false);
-    final shareUri = matrix.generateCircleShareUri(roomId, roomTitle);
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+    final shareUri = carpool.generateCircleShareUri(roomId, roomTitle);
 
     showDialog(
       context: context,
@@ -216,11 +352,17 @@ class _CirclesScreenState extends State<CirclesScreen> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('Share this matrix.to link with families for self-service onboarding:'),
+            const Text(
+              'Share this matrix.to link with families for self-service onboarding:',
+            ),
             const SizedBox(height: 12),
             SelectableText(
               shareUri,
-              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Colors.blue),
+              style: const TextStyle(
+                fontWeight: FontWeight.bold,
+                fontSize: 13,
+                color: Colors.blue,
+              ),
             ),
             const SizedBox(height: 16),
             const Row(
@@ -247,20 +389,216 @@ class _CirclesScreenState extends State<CirclesScreen> {
     );
   }
 
-  void _handleToggleLocationPrivacy(bool value) async {
+  Future<void> _handleApproveKnock(KnockRequest knock) async {
     if (_selectedOrg == null) return;
-    final matrix = Provider.of<MatrixService>(context, listen: false);
-    await matrix.updateLocationPrivacyPolicy(_selectedOrg!.orgId, value);
-    await _loadData();
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Location privacy policy set to: ${value ? "Enforced (Drivers Only)" : "Public Address"}')),
-      );
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+    try {
+      await carpool.approveKnock(_orgSpaceId(_selectedOrg!), knock.userId);
+      await _loadOrgDetails(_selectedOrg!.orgId);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Approved join request from ${knock.userId}')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to approve request: $e')),
+        );
+      }
     }
   }
 
+  Future<void> _handleRejectKnock(KnockRequest knock) async {
+    if (_selectedOrg == null) return;
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+    try {
+      await carpool.rejectKnock(
+        _orgSpaceId(_selectedOrg!),
+        knock.userId,
+        reason: 'Rejected by moderator',
+      );
+      await _loadOrgDetails(_selectedOrg!.orgId);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Rejected join request from ${knock.userId}')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to reject request: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _handleSyncIcalUrl() async {
+    final org = _selectedOrg;
+    if (org == null) return;
+    final feedUrl = org.icalFeedUrl.trim();
+    if (feedUrl.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('No iCal URL configured for this Organization.'),
+        ),
+      );
+      return;
+    }
+
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+    setState(() => _isSyncingIcal = true);
+    IcalCorsBlockedException? corsBlocked;
+    try {
+      final count = await carpool.syncIcalUrlOnDemand(
+        orgSpaceId: _orgSpaceId(org),
+        scheduleId: org.orgId,
+        feedUrl: feedUrl,
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Synced $count event(s) from iCal URL.')),
+        );
+      }
+    } on IcalCorsBlockedException catch (e) {
+      corsBlocked = e;
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('iCal sync failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isSyncingIcal = false);
+    }
+
+    if (corsBlocked != null && mounted) {
+      final uploadNow = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.cloud_off, color: Colors.orange),
+              SizedBox(width: 8),
+              Expanded(child: Text('Direct Calendar Fetch Blocked')),
+            ],
+          ),
+          content: Text(
+            '${corsBlocked!.message}\n\nWould you like to upload a downloaded .ics file instead?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton.icon(
+              onPressed: () => Navigator.pop(ctx, true),
+              icon: const Icon(Icons.upload_file),
+              label: const Text('Upload .ics File'),
+            ),
+          ],
+        ),
+      );
+      if (uploadNow == true && mounted) {
+        await _handleUploadIcsFile();
+      }
+    }
+  }
+
+  Future<void> _handleUploadIcsFile() async {
+    final org = _selectedOrg;
+    if (org == null) return;
+
+    try {
+      final file = await FilePicker.pickFile(
+        type: FileType.custom,
+        allowedExtensions: const ['ics'],
+      );
+      if (file == null) return;
+
+      final bytes = await file.readAsBytes();
+      final icsContent = utf8.decode(bytes, allowMalformed: true);
+      if (!mounted) return;
+
+      final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+      final count = await carpool.importIcsContent(
+        orgSpaceId: _orgSpaceId(org),
+        scheduleId: org.orgId,
+        icsContent: icsContent,
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Imported $count event(s) from ${file.name}.'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to import .ics file: $e')),
+        );
+      }
+    }
+  }
+
+  void _handleOpenPiiConsentSheet() {
+    final circle = _selectedCircle;
+    if (circle == null) return;
+    showPiiConsentSheet(
+      context: context,
+      familyRoomId: _familyRoomId ?? '',
+      circleRoomId: _circleRoomId(circle),
+      circleName: circle.name,
+    );
+  }
+
+  void _handleInviteDialog() {
+    final org = _selectedOrg;
+    if (org == null) return;
+    final roomId = _selectedCircle != null
+        ? _circleRoomId(_selectedCircle!)
+        : _orgSpaceId(org);
+    final roomTitle = _selectedCircle?.name ?? org.name;
+    final controller = TextEditingController();
+
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Invite to $roomTitle'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(
+            labelText: 'Matrix ID (@user:server) or Email',
+            border: OutlineInputBorder(),
+            prefixIcon: Icon(Icons.person_add),
+          ),
+          autofocus: true,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              final target = controller.text.trim();
+              Navigator.pop(ctx);
+              if (target.isNotEmpty) {
+                _sendInviteToTarget(roomId, roomTitle, target);
+              }
+            },
+            child: const Text('Send Invitation'),
+          ),
+        ],
+      ),
+    ).whenComplete(controller.dispose);
+  }
+
   void _handlePromoteLeaderDialog() {
-    final roomId = _selectedCircle?.circleId ?? _selectedOrg?.orgId ?? '';
+    final roomId = _selectedCircle != null
+        ? _circleRoomId(_selectedCircle!)
+        : (_selectedOrg != null ? _orgSpaceId(_selectedOrg!) : '');
     if (roomId.isEmpty) return;
 
     final userController = TextEditingController();
@@ -272,7 +610,9 @@ class _CirclesScreenState extends State<CirclesScreen> {
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Text('Enter the Matrix User ID of the member to grant moderation/admin power levels (m.room.power_levels):'),
+            const Text(
+              'Enter the Matrix User ID of the member to grant moderation/admin power levels (m.room.power_levels):',
+            ),
             const SizedBox(height: 12),
             TextField(
               controller: userController,
@@ -292,12 +632,18 @@ class _CirclesScreenState extends State<CirclesScreen> {
             onPressed: () async {
               final targetUser = userController.text.trim();
               if (targetUser.isNotEmpty) {
-                final matrix = Provider.of<MatrixService>(context, listen: false);
-                await matrix.updateRoomPowerLevels(roomId, targetUser, 50); // Power level 50 = Moderator
+                final carpool =
+                    Provider.of<CarpoolMatrixService>(context, listen: false);
+                await carpool.updateRoomPowerLevels(roomId, targetUser, 50);
                 if (ctx.mounted) {
+                  final messenger = ScaffoldMessenger.of(ctx);
                   Navigator.pop(ctx);
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('Granted Co-Coordinator power level to $targetUser')),
+                  messenger.showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        'Granted Co-Coordinator power level to $targetUser',
+                      ),
+                    ),
                   );
                 }
               }
@@ -306,26 +652,21 @@ class _CirclesScreenState extends State<CirclesScreen> {
           ),
         ],
       ),
-    );
+    ).whenComplete(userController.dispose);
   }
 
-  void _handleInvite() async {
-    final roomId = _selectedCircle?.circleId ?? _selectedOrg?.orgId ?? '';
-    final roomTitle = _selectedCircle?.name ?? _selectedOrg?.name ?? 'Carpool Group';
-    if (_inviteController.text.trim().isEmpty || roomId.isEmpty) return;
-
-    final matrix = Provider.of<MatrixService>(context, listen: false);
-    final input = _inviteController.text.trim();
-
+  Future<void> _sendInviteToTarget(
+    String roomId,
+    String roomTitle,
+    String input,
+  ) async {
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
     if (input.contains('@') && !input.startsWith('@')) {
-      // Email invitation -> Generate mailto: link
-      final mailtoUrl = matrix.generateEmailInviteLink(
+      final mailtoUrl = carpool.generateEmailInviteLink(
         roomId,
         roomTitle,
         input,
       );
-
-      _inviteController.clear();
       if (mounted) {
         showDialog(
           context: context,
@@ -339,10 +680,15 @@ class _CirclesScreenState extends State<CirclesScreen> {
                 const SizedBox(height: 12),
                 SelectableText(
                   mailtoUrl,
-                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+                  style: const TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 12,
+                  ),
                 ),
                 const SizedBox(height: 12),
-                const Text('Send this mailto link or copy the join URL to send via email.'),
+                const Text(
+                  'Send this mailto link or copy the join URL to send via email.',
+                ),
               ],
             ),
             actions: [
@@ -355,10 +701,8 @@ class _CirclesScreenState extends State<CirclesScreen> {
         );
       }
     } else {
-      // Matrix ID invitation
       try {
-        await matrix.inviteMember(roomId, input);
-        _inviteController.clear();
+        await carpool.inviteMember(roomId, input);
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(content: Text('Matrix room invitation sent to $input!')),
@@ -372,6 +716,19 @@ class _CirclesScreenState extends State<CirclesScreen> {
         }
       }
     }
+  }
+
+  Future<void> _handleInvite() async {
+    final roomId = _selectedCircle != null
+        ? _circleRoomId(_selectedCircle!)
+        : (_selectedOrg != null ? _orgSpaceId(_selectedOrg!) : '');
+    final roomTitle =
+        _selectedCircle?.name ?? _selectedOrg?.name ?? 'Carpool Group';
+    final input = _inviteController.text.trim();
+    if (input.isEmpty || roomId.isEmpty) return;
+
+    _inviteController.clear();
+    await _sendInviteToTarget(roomId, roomTitle, input);
   }
 
   @override
@@ -399,18 +756,20 @@ class _CirclesScreenState extends State<CirclesScreen> {
             EmptyStateWidget(
               icon: Icons.corporate_fare,
               title: 'No Organizations Found',
-              description: 'Create an Organization for your sports team, gymnastics club, or social group to manage shared schedules and carpool circles.',
+              description:
+                  'Create an Organization for your sports team, gymnastics club, or social group to manage shared schedules and carpool circles.',
               buttonText: 'Create Your First Organization',
               onButtonPressed: () {
                 _orgNameController.text = 'Westside Sports Team';
-                _orgIcalController.text = 'https://sports-club.org/calendars/u10.ics';
+                _orgIcalController.text =
+                    'https://sports-club.org/calendars/u10.ics';
                 _handleCreateOrg();
               },
             )
           else ...[
             // 1. Select Active Organization
             DropdownButtonFormField<String>(
-              value: _selectedOrg?.orgId,
+              initialValue: _selectedOrg?.orgId,
               decoration: const InputDecoration(
                 labelText: 'Active Organization (Shared Schedule)',
                 border: OutlineInputBorder(),
@@ -425,7 +784,8 @@ class _CirclesScreenState extends State<CirclesScreen> {
               onChanged: (val) {
                 if (val != null) {
                   setState(() {
-                    _selectedOrg = _organizations.firstWhere((o) => o.orgId == val);
+                    _selectedOrg =
+                        _organizations.firstWhere((o) => o.orgId == val);
                     _orgIcalController.text = _selectedOrg!.icalFeedUrl;
                   });
                   _loadOrgDetails(_selectedOrg!.orgId);
@@ -435,7 +795,7 @@ class _CirclesScreenState extends State<CirclesScreen> {
             const SizedBox(height: 16),
 
             if (_selectedOrg != null) ...[
-              // Organization Schedule Info
+              // Organization Schedule Info & Calendar Sync
               Card(
                 child: Padding(
                   padding: const EdgeInsets.all(16.0),
@@ -449,29 +809,134 @@ class _CirclesScreenState extends State<CirclesScreen> {
                           Expanded(
                             child: Text(
                               '${_selectedOrg!.name} Schedule',
-                              style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
+                              style: theme.textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.bold,
+                              ),
                             ),
                           ),
                         ],
                       ),
                       const SizedBox(height: 8),
-                      Text('iCal URL: ${_selectedOrg!.icalFeedUrl.isNotEmpty ? _selectedOrg!.icalFeedUrl : "None set"}',
-                          style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant)),
+                      Text(
+                        'iCal URL: ${_selectedOrg!.icalFeedUrl.isNotEmpty ? _selectedOrg!.icalFeedUrl : "None set"}',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          ElevatedButton.icon(
+                            onPressed:
+                                _isSyncingIcal ? null : _handleSyncIcalUrl,
+                            icon: _isSyncingIcal
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.sync),
+                            label: const Text('Sync iCal URL'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: _handleUploadIcsFile,
+                            icon: const Icon(Icons.upload_file),
+                            label: const Text('Upload .ics File'),
+                          ),
+                        ],
+                      ),
                       const Divider(height: 24),
-                      // US-307 Location Privacy Policy Toggle
-                      SwitchListTile(
-                        title: const Text('Enforce Location Address Privacy'),
-                        subtitle: const Text('Restrict street addresses exclusively to assigned drivers during active commute windows.'),
-                        value: _selectedOrg!.locationPrivacyEnforced,
-                        onChanged: _handleToggleLocationPrivacy,
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: _handleInviteDialog,
+                            icon: const Icon(Icons.person_add),
+                            label: const Text('Invite Member'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: _handlePromoteLeaderDialog,
+                            icon: const Icon(Icons.admin_panel_settings),
+                            label: const Text(
+                              'Promote Co-Coordinator / Leadership Handoff',
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+
+              // Knock Request Approval Queue
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16.0),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.how_to_reg_outlined,
+                            color: theme.colorScheme.primary,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Pending Join Requests (${_pendingKnocks.length})',
+                              style: theme.textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.refresh, size: 20),
+                            tooltip: 'Refresh Join Requests',
+                            onPressed: () =>
+                                _loadOrgDetails(_selectedOrg!.orgId),
+                          ),
+                        ],
                       ),
                       const SizedBox(height: 8),
-                      // US-313 Leadership Handoff & Delegated Moderation
-                      OutlinedButton.icon(
-                        onPressed: _handlePromoteLeaderDialog,
-                        icon: const Icon(Icons.admin_panel_settings),
-                        label: const Text('Promote Co-Coordinator / Leadership Handoff'),
-                      ),
+                      if (_pendingKnocks.isEmpty)
+                        const Text('No pending knock requests.')
+                      else
+                        ..._pendingKnocks.map(
+                          (knock) => ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            leading: const Icon(Icons.person_outline),
+                            title: Text(knock.displayName ?? knock.userId),
+                            subtitle: Text(
+                              knock.reason != null && knock.reason!.isNotEmpty
+                                  ? '${knock.userId} • ${knock.reason}'
+                                  : knock.userId,
+                            ),
+                            trailing: Wrap(
+                              spacing: 4,
+                              children: [
+                                TextButton(
+                                  onPressed: () => _handleRejectKnock(knock),
+                                  child: const Text(
+                                    'Reject',
+                                    style: TextStyle(color: Colors.red),
+                                  ),
+                                ),
+                                ElevatedButton(
+                                  onPressed: () => _handleApproveKnock(knock),
+                                  child: const Text('Approve'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
                     ],
                   ),
                 ),
@@ -487,19 +952,27 @@ class _CirclesScreenState extends State<CirclesScreen> {
                     children: [
                       Text(
                         'Organization Participants (My Family)',
-                        style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
                       const SizedBox(height: 8),
                       if (_allFamilyMembers.isEmpty)
-                        const Text('No family members added yet. Add family members in Settings.')
+                        const Text(
+                          'No family members added yet. Add family members in Settings.',
+                        )
                       else
                         ..._allFamilyMembers.map((member) {
-                          final isParticipant = _orgParticipants.any((p) => p.memberId == member.memberId);
+                          final isParticipant = _orgParticipants
+                              .any((p) => p.memberId == member.memberId);
                           return CheckboxListTile(
                             title: Text(member.name),
-                            subtitle: Text('${member.isAdult ? "Adult" : "Child"} • ${member.canDrive ? "Driver" : "Rider"}'),
+                            subtitle: Text(
+                              '${member.isAdult ? "Adult" : "Child"} • ${member.canDrive ? "Driver" : "Rider"}',
+                            ),
                             value: isParticipant,
-                            onChanged: (_) => _handleToggleParticipant(member.memberId),
+                            onChanged: (_) =>
+                                _handleToggleParticipant(member.memberId),
                           );
                         }),
                     ],
@@ -517,14 +990,18 @@ class _CirclesScreenState extends State<CirclesScreen> {
                     children: [
                       Text(
                         'Carpool Circle Subdivisions',
-                        style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
                       const SizedBox(height: 8),
                       if (_carpoolCircles.isEmpty)
-                        const Text('No carpool circles created under this organization yet.')
-                      else
+                        const Text(
+                          'No carpool circles created under this organization yet.',
+                        )
+                      else ...[
                         DropdownButtonFormField<String>(
-                          value: _selectedCircle?.circleId,
+                          initialValue: _selectedCircle?.circleId,
                           decoration: const InputDecoration(
                             labelText: 'Active Carpool Circle',
                             border: OutlineInputBorder(),
@@ -533,20 +1010,47 @@ class _CirclesScreenState extends State<CirclesScreen> {
                           items: _carpoolCircles.map((c) {
                             return DropdownMenuItem<String>(
                               value: c.circleId,
-                              child: Text(c.name, overflow: TextOverflow.ellipsis),
+                              child: Text(
+                                c.name,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             );
                           }).toList(),
                           onChanged: (val) {
                             if (val != null) {
                               setState(() {
-                                _selectedCircle = _carpoolCircles.firstWhere((c) => c.circleId == val);
+                                _selectedCircle = _carpoolCircles
+                                    .firstWhere((c) => c.circleId == val);
                               });
-                              _loadChatMessages(_selectedCircle!.circleId);
+                              _loadChatMessages(
+                                _circleRoomId(_selectedCircle!),
+                              );
                             }
                           },
                         ),
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            ElevatedButton.icon(
+                              onPressed: _handleOpenPiiConsentSheet,
+                              icon: const Icon(Icons.privacy_tip_outlined),
+                              label: const Text('Manage PII Consent'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: _handleRegisterAsDriver,
+                              icon: const Icon(Icons.directions_car_outlined),
+                              label: const Text('Register Me as Driver'),
+                            ),
+                          ],
+                        ),
+                      ],
                       const SizedBox(height: 12),
-                      Text('Create Circle Subdivision:', style: theme.textTheme.labelLarge),
+                      Text(
+                        'Create Circle Subdivision:',
+                        style: theme.textTheme.labelLarge,
+                      ),
                       const SizedBox(height: 8),
                       TextField(
                         controller: _circleNameController,
@@ -591,9 +1095,13 @@ class _CirclesScreenState extends State<CirclesScreen> {
                         children: [
                           Icon(Icons.chat, color: theme.colorScheme.primary),
                           const SizedBox(width: 8),
-                          Text(
-                            'Group Chat (${_selectedCircle != null ? _selectedCircle!.name : _selectedOrg!.name})',
-                            style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
+                          Expanded(
+                            child: Text(
+                              'Group Chat (${_selectedCircle != null ? _selectedCircle!.name : _selectedOrg!.name})',
+                              style: theme.textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
                           ),
                         ],
                       ),
@@ -602,24 +1110,36 @@ class _CirclesScreenState extends State<CirclesScreen> {
                         height: 160,
                         padding: const EdgeInsets.all(8),
                         decoration: BoxDecoration(
-                          border: Border.all(color: theme.colorScheme.outlineVariant),
+                          border: Border.all(
+                            color: theme.colorScheme.outlineVariant,
+                          ),
                           borderRadius: BorderRadius.circular(8),
                         ),
                         child: _chatMessages.isEmpty
-                            ? const Center(child: Text('No messages in this chat group yet.'))
+                            ? const Center(
+                                child: Text(
+                                  'No messages in this chat group yet.',
+                                ),
+                              )
                             : ListView.builder(
                                 itemCount: _chatMessages.length,
                                 itemBuilder: (ctx, idx) {
                                   final msg = _chatMessages[idx];
                                   return Padding(
-                                    padding: const EdgeInsets.symmetric(vertical: 4.0),
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 4.0,
+                                    ),
                                     child: RichText(
                                       text: TextSpan(
-                                        style: TextStyle(color: theme.colorScheme.onSurface),
+                                        style: TextStyle(
+                                          color: theme.colorScheme.onSurface,
+                                        ),
                                         children: [
                                           TextSpan(
                                             text: '${msg.senderName}: ',
-                                            style: const TextStyle(fontWeight: FontWeight.bold),
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.bold,
+                                            ),
                                           ),
                                           TextSpan(text: msg.content),
                                         ],
@@ -663,7 +1183,9 @@ class _CirclesScreenState extends State<CirclesScreen> {
                     children: [
                       Text(
                         'Invite Family to Organization / Circle',
-                        style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
                       const SizedBox(height: 12),
                       TextField(
@@ -689,7 +1211,6 @@ class _CirclesScreenState extends State<CirclesScreen> {
                             ),
                           ),
                           const SizedBox(width: 8),
-                          // US-306 Self-service onboarding QR & link sharing
                           OutlinedButton.icon(
                             onPressed: _handleShareOnboarding,
                             icon: const Icon(Icons.qr_code),
@@ -714,7 +1235,9 @@ class _CirclesScreenState extends State<CirclesScreen> {
                 children: [
                   Text(
                     'Create New Organization',
-                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
                   const SizedBox(height: 12),
                   TextField(

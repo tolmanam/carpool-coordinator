@@ -1,65 +1,21 @@
 import 'dart:convert';
 
+import 'package:carpool_coordinator/models/models.dart';
+import 'package:carpool_coordinator/screens/active_route_screen.dart';
+import 'package:carpool_coordinator/services/active_drive_outbox.dart';
+import 'package:carpool_coordinator/services/active_route_room_service.dart';
+import 'package:carpool_coordinator/services/background_streaming_service.dart';
+import 'package:carpool_coordinator/services/carpool_matrix_service.dart';
+import 'package:carpool_coordinator/services/database_service.dart';
+import 'package:carpool_coordinator/services/matrix_session_service.dart';
+import 'package:carpool_coordinator/services/sso_redirect_helper.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-import 'package:carpool_coordinator/models/models.dart';
-import 'package:carpool_coordinator/services/database_service.dart';
-import 'package:carpool_coordinator/services/matrix_service.dart';
-import 'package:carpool_coordinator/screens/active_route_screen.dart';
-
-// ---------------------------------------------------------------------------
-// Minimal MatrixService stub for widget tests
-// ---------------------------------------------------------------------------
-class _FakeMatrixService extends MatrixService {
-  final String fakeUsername;
-  final List<String> checkinLog = [];
-
-  _FakeMatrixService({
-    required DatabaseService dbService,
-    this.fakeUsername = '@driver:matrix.org',
-  }) : super(
-          dbService: dbService,
-          client: MockClient((request) async => http.Response('{}', 200)),
-        );
-
-  @override
-  String get username => fakeUsername;
-
-  @override
-  bool get isLoggedIn => true;
-
-  @override
-  Future<void> sendAttendanceCheckin(
-    String scheduleId,
-    int eventTimestamp,
-    String memberId,
-    String action,
-    String driverId,
-  ) async {
-    checkinLog.add('$memberId:$action');
-  }
-
-  @override
-  Future<void> sendAlert(String scheduleId, String type, String message) async {}
-
-  @override
-  Future<void> sendLocation(
-    String scheduleId,
-    double lat,
-    double lng,
-    List<Map<String, dynamic>> riders,
-  ) async {}
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+import 'support/fake_matrix_gateway.dart';
 
 /// Avoids real network tile requests in widget tests.
 class _TransparentTileProvider extends TileProvider {
@@ -73,14 +29,94 @@ class _TransparentTileProvider extends TileProvider {
       MemoryImage(_pixel);
 }
 
-Future<DatabaseService> _buildDb({
+class _RouteEnv {
+  final DatabaseService db;
+  final FakeMatrixGateway gateway;
+  final MatrixSessionService session;
+  final CarpoolMatrixService carpool;
+  final ActiveDriveOutbox outbox;
+  final ActiveRouteRoomService routeService;
+  final BackgroundStreamingService streaming;
+  final String circleRoomId;
+
+  _RouteEnv({
+    required this.db,
+    required this.gateway,
+    required this.session,
+    required this.carpool,
+    required this.outbox,
+    required this.routeService,
+    required this.streaming,
+    required this.circleRoomId,
+  });
+
+  Widget wrap() {
+    return MultiProvider(
+      providers: [
+        ChangeNotifierProvider<DatabaseService>.value(value: db),
+        ChangeNotifierProvider<MatrixSessionService>.value(value: session),
+        ChangeNotifierProvider<CarpoolMatrixService>.value(value: carpool),
+        ChangeNotifierProvider<ActiveDriveOutbox>.value(value: outbox),
+        ChangeNotifierProvider<ActiveRouteRoomService>.value(
+          value: routeService,
+        ),
+        ChangeNotifierProvider<BackgroundStreamingService>.value(
+          value: streaming,
+        ),
+      ],
+      child: MaterialApp(
+        home: ActiveRouteScreen(
+          scheduleId: 'sched_test',
+          circleRoomId: circleRoomId,
+          eventTimestamp: 1700000000000,
+          tileProvider: _TransparentTileProvider(),
+        ),
+      ),
+    );
+  }
+}
+
+Future<_RouteEnv> _buildEnv({
   bool includeRiders = true,
+  bool includeConsentForRider1 = true,
   bool driverCoordsZero = false,
   bool riderPinRequired = false,
   String riderPin = '',
 }) async {
   final db = DatabaseService();
   await db.initDatabase(inMemoryPath: inMemoryDatabasePath);
+  final gateway = FakeMatrixGateway();
+  final session = MatrixSessionService(
+    gateway: gateway,
+    dbService: db,
+    ssoRedirectHelper: UriSsoRedirectHelper(
+      Uri.parse('https://carpool.app/sso/callback'),
+    ),
+  );
+  await session.login(
+    '@driver:matrix.org',
+    'pw',
+    homeserverUrl: 'https://matrix.org',
+  );
+  gateway.setUserDeviceVerified('@driver:matrix.org', session.deviceId, true);
+
+  final circleRoomId = await gateway.createRoom(
+    name: 'Test Circle',
+    roomType: carpoolCircleRoomType,
+    joinRule: 'restricted',
+    enableEncryption: true,
+  );
+
+  final carpool = CarpoolMatrixService(gateway: gateway, dbService: db);
+  final outbox = ActiveDriveOutbox(gateway: gateway, dbService: db);
+  final routeService = ActiveRouteRoomService(
+    gateway: gateway,
+    dbService: db,
+    outbox: outbox,
+  );
+  final streaming = BackgroundStreamingService(
+    activeRouteRoomService: routeService,
+  );
 
   final schedule = Schedule(
     scheduleId: 'sched_test',
@@ -92,88 +128,108 @@ Future<DatabaseService> _buildDb({
   );
   await db.insertSchedule(schedule);
 
-  final driverFamily = Family(
-    matrixId: '@driver:matrix.org',
-    familyName: 'Driver Family',
-    latitude: driverCoordsZero ? 0.0 : 34.0522,
-    longitude: driverCoordsZero ? 0.0 : -118.2437,
-    addressText: '123 Driver St',
-    lastUpdated: 0,
+  await db.insertFamily(
+    Family(
+      familyRoomId: '!driver_fam:matrix.org',
+      familyName: 'Driver Family',
+      latitude: driverCoordsZero ? 0.0 : 34.0522,
+      longitude: driverCoordsZero ? 0.0 : -118.2437,
+      addressText: '123 Driver St',
+      lastUpdated: 0,
+    ),
   );
-  await db.insertFamily(driverFamily);
-
-  final driverMember = FamilyMember(
-    memberId: 'driver_mem',
-    matrixId: '@driver:matrix.org',
-    name: 'Test Driver',
-    role: 'parent',
-    isAdult: true,
-    canDrive: true,
+  await db.insertFamilyMember(
+    FamilyMember(
+      memberId: 'driver_mem',
+      familyRoomId: '!driver_fam:matrix.org',
+      name: 'Test Driver',
+      role: 'parent',
+      isAdult: true,
+      canDrive: true,
+    ),
   );
-  await db.insertFamilyMember(driverMember);
-
-  await db.insertSignup(Signup(
-    id: 'signup_driver',
-    scheduleId: 'sched_test',
-    eventTimestamp: 1700000000000,
-    memberId: 'driver_mem',
-    role: 'driver',
-    status: 'scheduled',
-  ));
+  await db.insertSignup(
+    Signup(
+      id: 'signup_driver',
+      scheduleId: 'sched_test',
+      circleRoomId: circleRoomId,
+      eventTimestamp: 1700000000000,
+      memberId: 'driver_mem',
+      role: 'driver',
+      status: 'scheduled',
+    ),
+  );
 
   if (includeRiders) {
-    final rider1Family = Family(
-      matrixId: '@rider1:matrix.org',
-      familyName: 'Rider1 Family',
-      latitude: 34.0600,
-      longitude: -118.2500,
-      addressText: '456 Rider Ave',
-      lastUpdated: 0,
+    await db.insertFamily(
+      Family(
+        familyRoomId: '!rider1_fam:matrix.org',
+        familyName: 'Rider1 Family',
+        latitude: 34.0600,
+        longitude: -118.2500,
+        addressText: '456 Rider Ave',
+        lastUpdated: 0,
+      ),
     );
-    await db.insertFamily(rider1Family);
-
-    final rider1 = FamilyMember(
-      memberId: 'rider1_mem',
-      matrixId: '@rider1:matrix.org',
-      name: 'Alice Rider',
-      role: 'child',
-      isAdult: false,
-      requiresBoosterSeat: false,
-      medicalNotes: '',
+    await db.insertFamilyMember(
+      FamilyMember(
+        memberId: 'rider1_mem',
+        familyRoomId: '!rider1_fam:matrix.org',
+        name: 'Alice Rider',
+        role: 'child',
+        isAdult: false,
+      ),
     );
-    await db.insertFamilyMember(rider1);
+    await db.insertSignup(
+      Signup(
+        id: 'signup_rider1',
+        scheduleId: 'sched_test',
+        circleRoomId: circleRoomId,
+        eventTimestamp: 1700000000000,
+        memberId: 'rider1_mem',
+        role: 'rider',
+        status: 'scheduled',
+        handoffPinRequired: riderPinRequired,
+        handoffPin: riderPin,
+      ),
+    );
 
-    await db.insertSignup(Signup(
-      id: 'signup_rider1',
-      scheduleId: 'sched_test',
-      eventTimestamp: 1700000000000,
-      memberId: 'rider1_mem',
-      role: 'rider',
-      status: 'scheduled',
-      handoffPinRequired: riderPinRequired,
-      handoffPin: riderPin,
-    ));
+    if (includeConsentForRider1) {
+      await db.upsertConsentedPii(
+        ConsentedPiiRecord(
+          familyRoomId: '!rider1_fam:matrix.org',
+          circleRoomId: circleRoomId,
+          memberId: 'rider1_mem',
+          driverUserId: '@driver:matrix.org',
+          grantedFields: const {PiiField.addressCoords},
+          addressText: '456 Rider Ave',
+          latitude: 34.0600,
+          longitude: -118.2500,
+          updatedAt: 100,
+        ),
+      );
+    }
   }
 
   addTearDown(() async {
+    streaming.dispose();
+    routeService.dispose();
+    outbox.dispose();
+    carpool.dispose();
+    session.dispose();
+    gateway.dispose();
     await db.db.close();
   });
-  return db;
-}
 
-Widget _buildTestApp(DatabaseService db, _FakeMatrixService matrix) {
-  return MultiProvider(
-    providers: [
-      ChangeNotifierProvider<DatabaseService>.value(value: db),
-      ChangeNotifierProvider<MatrixService>.value(value: matrix),
-    ],
-    child: MaterialApp(
-      home: ActiveRouteScreen(
-        scheduleId: 'sched_test',
-        eventTimestamp: 1700000000000,
-        tileProvider: _TransparentTileProvider(),
-      ),
-    ),
+  return _RouteEnv(
+    db: db,
+    gateway: gateway,
+    session: session,
+    carpool: carpool,
+    outbox: outbox,
+    routeService: routeService,
+    streaming: streaming,
+    circleRoomId: circleRoomId,
   );
 }
 
@@ -183,10 +239,6 @@ Future<void> _pumpScreen(WidgetTester tester) async {
     await tester.pump(const Duration(milliseconds: 100));
   }
 }
-
-// ---------------------------------------------------------------------------
-// Tests — Task 3: data resolution
-// ---------------------------------------------------------------------------
 
 void main() {
   setUpAll(() {
@@ -199,97 +251,111 @@ void main() {
     databaseFactory = databaseFactoryFfiNoIsolate;
   });
 
-  group('ActiveRouteScreen — Task 3: data resolution', () {
+  group('ActiveRouteScreen — data resolution & consent isolation', () {
     testWidgets('shows empty state when no riders found', (tester) async {
-      final db = await _buildDb(includeRiders: false);
-      final matrix = _FakeMatrixService(dbService: db);
-      await tester.pumpWidget(_buildTestApp(db, matrix));
-      // Let async loading complete
+      final env = await _buildEnv(includeRiders: false);
+      await tester.pumpWidget(env.wrap());
       await _pumpScreen(tester);
 
       expect(find.text('No riders for this carpool'), findsOneWidget);
     });
 
     testWidgets('shows missing coords banner when driver family unset', (tester) async {
-      final db = await _buildDb(driverCoordsZero: true);
-      final matrix = _FakeMatrixService(dbService: db);
-      await tester.pumpWidget(_buildTestApp(db, matrix));
+      final env = await _buildEnv(driverCoordsZero: true);
+      await tester.pumpWidget(env.wrap());
       await _pumpScreen(tester);
 
       expect(find.textContaining('home address is not set'), findsOneWidget);
     });
 
-    testWidgets('renders waypoints for 2 rider signups (driver_start + 2 pickups + destination)', (tester) async {
-      final db = await _buildDb();
-
-      // Add a 2nd rider for a 4-waypoint test
-      final rider2Family = Family(
-        matrixId: '@rider2:matrix.org',
-        familyName: 'Rider2 Family',
-        latitude: 34.0700,
-        longitude: -118.2600,
-        addressText: '789 Rider Blvd',
-        lastUpdated: 0,
-      );
-      await db.insertFamily(rider2Family);
-      final rider2 = FamilyMember(
-        memberId: 'rider2_mem',
-        matrixId: '@rider2:matrix.org',
-        name: 'Bob Rider',
-        role: 'child',
-        isAdult: false,
-      );
-      await db.insertFamilyMember(rider2);
-      await db.insertSignup(Signup(
-        id: 'signup_rider2',
-        scheduleId: 'sched_test',
-        eventTimestamp: 1700000000000,
-        memberId: 'rider2_mem',
-        role: 'rider',
-        status: 'scheduled',
-      ));
-
-      final matrix = _FakeMatrixService(dbService: db);
-      await tester.pumpWidget(_buildTestApp(db, matrix));
+    testWidgets('shows pending parental consent when external rider lacks consented_pii_cache entry', (tester) async {
+      final env = await _buildEnv(includeConsentForRider1: false);
+      await tester.pumpWidget(env.wrap());
       await _pumpScreen(tester);
 
-      // 2 riders → 4 waypoints: start + 2 pickups + destination
-      // Expect pickup names present
+      expect(find.text('Address pending parental consent'), findsOneWidget);
+      expect(find.text('456 Rider Ave'), findsNothing);
+    });
+
+    testWidgets('renders waypoints for 2 consented rider signups', (tester) async {
+      final env = await _buildEnv();
+
+      await env.db.insertFamily(
+        Family(
+          familyRoomId: '!rider2_fam:matrix.org',
+          familyName: 'Rider2 Family',
+          latitude: 34.0700,
+          longitude: -118.2600,
+          addressText: '789 Rider Blvd',
+          lastUpdated: 0,
+        ),
+      );
+      await env.db.insertFamilyMember(
+        FamilyMember(
+          memberId: 'rider2_mem',
+          familyRoomId: '!rider2_fam:matrix.org',
+          name: 'Bob Rider',
+          role: 'child',
+          isAdult: false,
+        ),
+      );
+      await env.db.insertSignup(
+        Signup(
+          id: 'signup_rider2',
+          scheduleId: 'sched_test',
+          circleRoomId: env.circleRoomId,
+          eventTimestamp: 1700000000000,
+          memberId: 'rider2_mem',
+          role: 'rider',
+          status: 'scheduled',
+        ),
+      );
+      await env.db.upsertConsentedPii(
+        ConsentedPiiRecord(
+          familyRoomId: '!rider2_fam:matrix.org',
+          circleRoomId: env.circleRoomId,
+          memberId: 'rider2_mem',
+          driverUserId: '@driver:matrix.org',
+          grantedFields: const {PiiField.addressCoords},
+          addressText: '789 Rider Blvd',
+          latitude: 34.0700,
+          longitude: -118.2600,
+          updatedAt: 100,
+        ),
+      );
+
+      await tester.pumpWidget(env.wrap());
+      await _pumpScreen(tester);
+
       expect(find.textContaining('Alice Rider'), findsWidgets);
       expect(find.textContaining('Bob Rider'), findsWidgets);
-      // Expect destination text
       expect(find.textContaining('Destination'), findsWidgets);
     });
   });
 
-  // ---------------------------------------------------------------------------
-  // Tests — Task 4: PIN handoff verification
-  // ---------------------------------------------------------------------------
-
-  group('ActiveRouteScreen — Task 4: PIN verification', () {
+  group('ActiveRouteScreen — PIN verification & check-in dispatch', () {
     testWidgets('wrong PIN shows error snackbar and does not record check-in', (tester) async {
-      final db = await _buildDb(riderPinRequired: true, riderPin: '5678');
-      final matrix = _FakeMatrixService(dbService: db);
-      await tester.pumpWidget(_buildTestApp(db, matrix));
+      final env = await _buildEnv(riderPinRequired: true, riderPin: '5678');
+      await tester.pumpWidget(env.wrap());
       await _pumpScreen(tester);
 
-      // Tap 'Child Boarded' button
       await tester.tap(find.text('Child Boarded').first);
       await _pumpScreen(tester);
 
-      // Enter wrong PIN
       await tester.enterText(find.byType(TextField).last, '0000');
       await tester.tap(find.text('Verify PIN'));
       await _pumpScreen(tester);
 
       expect(find.textContaining('Invalid PIN'), findsOneWidget);
-      expect(matrix.checkinLog, isEmpty);
+      expect(
+        await env.db.getAttendanceRecords('sched_test', 1700000000000),
+        isEmpty,
+      );
     });
 
     testWidgets('correct PIN records check-in and updates button', (tester) async {
-      final db = await _buildDb(riderPinRequired: true, riderPin: '5678');
-      final matrix = _FakeMatrixService(dbService: db);
-      await tester.pumpWidget(_buildTestApp(db, matrix));
+      final env = await _buildEnv(riderPinRequired: true, riderPin: '5678');
+      await tester.pumpWidget(env.wrap());
       await _pumpScreen(tester);
 
       await tester.tap(find.text('Child Boarded').first);
@@ -299,22 +365,25 @@ void main() {
       await tester.tap(find.text('Verify PIN'));
       await _pumpScreen(tester);
 
-      expect(matrix.checkinLog.isNotEmpty, isTrue);
+      final records =
+          await env.db.getAttendanceRecords('sched_test', 1700000000000);
+      expect(records, isNotEmpty);
+      expect(records.first.checkInType, 'pickup_pin_verified');
       expect(find.text('Pickup Recorded'), findsOneWidget);
     });
 
     testWidgets('no PIN required records check-in without showing dialog', (tester) async {
-      final db = await _buildDb(riderPinRequired: false);
-      final matrix = _FakeMatrixService(dbService: db);
-      await tester.pumpWidget(_buildTestApp(db, matrix));
+      final env = await _buildEnv(riderPinRequired: false);
+      await tester.pumpWidget(env.wrap());
       await _pumpScreen(tester);
 
       await tester.tap(find.text('Child Boarded').first);
       await _pumpScreen(tester);
 
-      // No PIN dialog should appear
       expect(find.text('Verify PIN'), findsNothing);
-      expect(matrix.checkinLog.isNotEmpty, isTrue);
+      final records =
+          await env.db.getAttendanceRecords('sched_test', 1700000000000);
+      expect(records, isNotEmpty);
       expect(find.text('Pickup Recorded'), findsOneWidget);
     });
   });

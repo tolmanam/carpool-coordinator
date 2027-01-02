@@ -117,6 +117,34 @@ class CarpoolMatrixService extends ChangeNotifier {
     return Set.unmodifiable(_circleDriversCache[circleRoomId] ?? const {});
   }
 
+  /// Fetches `org.carpool.circle.drivers` state for [circleRoomId] and updates
+  /// the in-memory driver pool cache.
+  Future<Set<String>> loadPotentialDriversForCircle(String circleRoomId) async {
+    try {
+      final state = await gateway.getRoomState(
+        circleRoomId,
+        carpoolCircleDriversEventType,
+      );
+      final rawDrivers = state?['drivers'];
+      if (rawDrivers is List) {
+        final drivers = rawDrivers
+            .whereType<String>()
+            .map((id) => id.trim())
+            .where((id) => id.isNotEmpty)
+            .toSet();
+        _circleDriversCache[circleRoomId] = drivers;
+      }
+    } catch (e) {
+      debugPrint('Error loading potential drivers for $circleRoomId: $e');
+    }
+    return potentialDriversForCircle(circleRoomId);
+  }
+
+  /// Returns true when [roomId] is a hidden sensitive room (`org.carpool.pii_grant`
+  /// or `org.carpool.route_gps_room`) that must never appear in chat room lists.
+  Future<bool> isSensitiveHiddenRoom(String roomId) =>
+      _isSensitiveHiddenRoom(roomId);
+
   @override
   void dispose() {
     _disposed = true;

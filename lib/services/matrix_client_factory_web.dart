@@ -5,7 +5,11 @@ import 'package:vodozemac/vodozemac.dart' as vod;
 ///
 /// Uses `package:vodozemac` directly because `flutter_vodozemac` imports
 /// `dart:io` unconditionally.
-Future<void> initVodozemac() => vod.init(wasmPath: './pkg/');
+Future<void> initVodozemac() async {
+  if (!vod.isInitialized()) {
+    await vod.init(wasmPath: './pkg/');
+  }
+}
 
 /// Opens the IndexedDB-backed [MatrixSdkDatabase] on Web.
 Future<MatrixSdkDatabase> openMatrixDatabase(String name) =>

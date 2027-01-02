@@ -342,6 +342,11 @@ class DatabaseService extends ChangeNotifier {
   }
 
   // --- Families & Members CRUD ---
+  Future<List<Family>> getAllFamilies() async {
+    final res = await db.query('cached_families');
+    return res.map((m) => Family.fromMap(m)).toList();
+  }
+
   Future<Family?> getFamily(String familyRoomId) async {
     final res = await db.query(
       'cached_families',

@@ -82,7 +82,7 @@ void main() {
 
     test('resolveRiderLocation evaluates custody schedule weekday in UTC', () {
       final family = Family(
-        matrixId: '@parent:matrix.org',
+        familyRoomId: '!fam:matrix.org',
         familyName: 'Household A',
         latitude: 34.0,
         longitude: -118.0,
@@ -91,7 +91,7 @@ void main() {
       );
       final child = FamilyMember(
         memberId: 'child_1',
-        matrixId: '@parent:matrix.org',
+        familyRoomId: '!fam:matrix.org',
         name: 'Jordan',
         role: 'child',
         custodyScheduleJson: '{"1": {"latitude": 34.1, "longitude": -118.1, "address": "200 B St"}}',

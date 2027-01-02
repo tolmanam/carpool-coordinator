@@ -34,7 +34,7 @@ packages:
     source: hosted
     version: "2.13.1"
   base58check:
-    dependency: "direct main"
+    dependency: transitive
     description:
       name: base58check
       sha256: "6c300dfc33e598d2fe26319e13f6243fea81eaf8204cb4c6b69ef20a625319a5"
@@ -66,7 +66,7 @@ packages:
     source: hosted
     version: "2.1.1"
   canonical_json:
-    dependency: "direct main"
+    dependency: transitive
     description:
       name: canonical_json
       sha256: "618db0b1ea4238a3ef2f325908beee6269550d73b69dc5220456b75ce3cec072"
@@ -121,14 +121,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "3.0.7"
-  cryptography:
-    dependency: "direct main"
-    description:
-      name: cryptography
-      sha256: "3eda3029d34ec9095a27a198ac9785630fe525c0eb6a49f3d575272f8e792ef0"
-      url: "https://pub.dev"
-    source: hosted
-    version: "2.9.0"
   csslib:
     dependency: transitive
     description:

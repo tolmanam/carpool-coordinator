@@ -1,13 +1,17 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
-import '../services/matrix_service.dart';
-import '../services/matrix_ssss.dart';
-import '../services/database_service.dart';
-import '../models/models.dart';
-import '../widgets/about_app_dialog.dart';
 import '../config/app_info.dart';
+import '../models/models.dart';
+import '../services/carpool_matrix_service.dart';
+import '../services/database_service.dart';
+import '../services/matrix_gateway.dart';
+import '../services/matrix_session_service.dart';
+import '../services/matrix_verification_service.dart';
+import '../widgets/about_app_dialog.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -19,8 +23,13 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   final _familyNameController = TextEditingController();
   final _familyAddressController = TextEditingController();
+  final _inviteFamilyUserController = TextEditingController();
+  bool _inviteAsParent = true;
+
   final Set<String> _userRoles = {'Parent', 'Driver'};
   String _notificationSound = 'Default';
+  String? _familyRoomId;
+  String? _familySpaceId;
   bool _isLoading = true;
 
   List<FamilyMember> _familyMembers = [];
@@ -39,32 +48,96 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _memberLiabilityConfirmed = false;
   bool _memberSupportsBooster = true;
 
+  StreamSubscription<SasVerificationSession>? _incomingVerificationSub;
+  String? _openVerificationDialogSessionId;
+
   @override
   void initState() {
     super.initState();
     _loadSettings();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _subscribeIncomingVerifications();
+      _refreshDevicesSilently();
+    });
+  }
+
+  @override
+  void dispose() {
+    _incomingVerificationSub?.cancel();
+    _familyNameController.dispose();
+    _familyAddressController.dispose();
+    _inviteFamilyUserController.dispose();
+    _memberNameController.dispose();
+    _memberEmailController.dispose();
+    _memberPhoneController.dispose();
+    _memberEmergencyController.dispose();
+    _memberMatrixIdController.dispose();
+    _memberLicenseController.dispose();
+    _memberMaxDetourController.dispose();
+    super.dispose();
+  }
+
+  void _subscribeIncomingVerifications() {
+    final verification =
+        Provider.of<MatrixVerificationService>(context, listen: false);
+    _incomingVerificationSub =
+        verification.incomingVerifications.listen((session) {
+      if (!mounted) return;
+      if (_openVerificationDialogSessionId == session.sessionId) return;
+      _openSasVerificationDialog(verification, session);
+    });
+  }
+
+  Future<void> _refreshDevicesSilently() async {
+    final session = Provider.of<MatrixSessionService>(context, listen: false);
+    if (!session.isLoggedIn) return;
+    final verification =
+        Provider.of<MatrixVerificationService>(context, listen: false);
+    try {
+      await verification.refreshDevices();
+    } catch (e) {
+      debugPrint('Error refreshing devices on settings load: $e');
+    }
   }
 
   Future<void> _loadSettings() async {
     final db = Provider.of<DatabaseService>(context, listen: false);
-    final matrix = Provider.of<MatrixService>(context, listen: false);
+    final session = Provider.of<MatrixSessionService>(context, listen: false);
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
 
-    final userMatrixId = matrix.username.startsWith('@') ? matrix.username : '@${matrix.username}:matrix.org';
-    final family = await db.getFamily(userMatrixId);
+    String? familyRoomId = carpool.activeFamilyRoomId;
+    Family? family;
+    if (familyRoomId != null && familyRoomId.isNotEmpty) {
+      family = await db.getFamily(familyRoomId);
+    }
+    if (family == null) {
+      final families = await db.getAllFamilies();
+      if (families.isNotEmpty) {
+        family = families.first;
+        familyRoomId = family.familyRoomId;
+      }
+    }
+
+    _familyRoomId = familyRoomId;
+    _familySpaceId = carpool.activeFamilySpaceId;
 
     if (family != null) {
       _familyNameController.text = family.familyName;
       _familyAddressController.text = family.addressText;
     } else {
-      _familyNameController.text = 'The ${matrix.username.replaceAll('@', '').split(':').first} Family';
+      final shortName = session.userId.isNotEmpty
+          ? session.userId.replaceAll('@', '').split(':').first
+          : 'My';
+      _familyNameController.text = 'The $shortName Family';
       _familyAddressController.text = '';
     }
 
     final sound = await db.getSetting('notification_sound');
     if (sound != null) {
       _notificationSound = sound;
-    } else if (matrix.notificationSound.isNotEmpty) {
-      _notificationSound = matrix.notificationSound;
+    } else if (session.notificationSound.isNotEmpty) {
+      _notificationSound = session.notificationSound;
     }
 
     await _loadFamilyMembers();
@@ -86,7 +159,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _loadFamilyMembers() async {
     final db = Provider.of<DatabaseService>(context, listen: false);
-    final members = await db.getAllFamilyMembers();
+    final members = _familyRoomId != null && _familyRoomId!.isNotEmpty
+        ? await db.getFamilyMembers(_familyRoomId!)
+        : await db.getAllFamilyMembers();
     if (mounted) {
       setState(() {
         _familyMembers = members;
@@ -94,90 +169,223 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  void _handleAddFamilyMember() async {
+  Future<Family> _ensureFamilySpace(CarpoolMatrixService carpool) async {
+    final desiredName = _familyNameController.text.trim().isNotEmpty
+        ? _familyNameController.text.trim()
+        : 'My Family';
+    final family = await carpool.createOrGetFamilySpace(desiredName);
+    _familyRoomId = family.familyRoomId;
+    _familySpaceId = carpool.activeFamilySpaceId;
+    return family;
+  }
+
+  Future<void> _handleCreateOrSyncFamilySpace() async {
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+    try {
+      final family = await _ensureFamilySpace(carpool);
+      await _loadFamilyMembers();
+      if (mounted) {
+        setState(() {});
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Family Space ready (${family.familyName}: ${family.familyRoomId})',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not create Family Space: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _handleInviteFamilyMember() async {
+    final targetUserId = _inviteFamilyUserController.text.trim();
+    if (targetUserId.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Enter a Matrix User ID to invite.')),
+      );
+      return;
+    }
+
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+    try {
+      if (_familySpaceId == null ||
+          _familySpaceId!.isEmpty ||
+          _familyRoomId == null ||
+          _familyRoomId!.isEmpty) {
+        await _ensureFamilySpace(carpool);
+      }
+      await carpool.inviteFamilyMember(
+        familySpaceId: _familySpaceId!,
+        familyRoomId: _familyRoomId!,
+        userId: targetUserId,
+        isParent: _inviteAsParent,
+      );
+      _inviteFamilyUserController.clear();
+      if (mounted) {
+        setState(() {});
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Invited $targetUserId as ${_inviteAsParent ? 'Parent (PL 100)' : 'Child (PL 0)'}.',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Family invite failed: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _handleAddFamilyMember() async {
     final name = _memberNameController.text.trim();
     if (name.isEmpty) return;
 
     final db = Provider.of<DatabaseService>(context, listen: false);
-    final matrix = Provider.of<MatrixService>(context, listen: false);
-    final userMatrixId = matrix.username.startsWith('@') ? matrix.username : '@${matrix.username}:matrix.org';
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
 
-    // Ensure parent family row exists to satisfy foreign key constraint on cached_family_members.
-    var family = await db.getFamily(userMatrixId);
-    family ??= Family(
-      matrixId: userMatrixId,
-      familyName: _familyNameController.text.trim().isNotEmpty
-          ? _familyNameController.text.trim()
-          : 'My Family',
-      latitude: 0.0,
-      longitude: 0.0,
-      addressText: _familyAddressController.text.trim(),
-      lastUpdated: DateTime.now().millisecondsSinceEpoch,
-    );
+    try {
+      Family? family = _familyRoomId != null && _familyRoomId!.isNotEmpty
+          ? await db.getFamily(_familyRoomId!)
+          : null;
+      family ??= await _ensureFamilySpace(carpool);
+      final familyRoomId = family.familyRoomId;
 
-    final member = FamilyMember(
-      memberId: 'member_${DateTime.now().millisecondsSinceEpoch}',
-      matrixId: userMatrixId,
-      name: name,
-      role: _memberIsAdult ? 'parent' : 'child',
-      isAdult: _memberIsAdult,
-      canDrive: _memberCanDrive,
-      memberMatrixId: _memberMatrixIdController.text.trim(),
-      email: _memberEmailController.text.trim(),
-      phone: _memberPhoneController.text.trim(),
-      emergencyContact: _memberEmergencyController.text.trim(),
-      licenseNumber: _memberLicenseController.text.trim(),
-      insuranceAttestation: _memberInsuranceAttestation,
-      liabilityConfirmed: _memberLiabilityConfirmed,
-      maxDetourMinutes: int.tryParse(_memberMaxDetourController.text.trim()) ?? 15,
-      supportsBoosterSeats: _memberSupportsBooster,
-    );
-
-    final existingMembers = await db.getFamilyMembers(userMatrixId);
-    await matrix.saveFamilyProfile(family, [...existingMembers, member]);
-
-    _memberNameController.clear();
-    _memberEmailController.clear();
-    _memberPhoneController.clear();
-    _memberEmergencyController.clear();
-    _memberMatrixIdController.clear();
-
-    await _loadFamilyMembers();
-
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Added $name to Family!')),
+      final member = FamilyMember(
+        memberId: 'member_${DateTime.now().millisecondsSinceEpoch}',
+        familyRoomId: familyRoomId,
+        name: name,
+        role: _memberIsAdult ? 'parent' : 'child',
+        isAdult: _memberIsAdult,
+        canDrive: _memberCanDrive,
+        memberMatrixId: _memberMatrixIdController.text.trim(),
+        email: _memberEmailController.text.trim(),
+        phone: _memberPhoneController.text.trim(),
+        emergencyContact: _memberEmergencyController.text.trim(),
+        licenseNumber: _memberLicenseController.text.trim(),
+        insuranceAttestation: _memberInsuranceAttestation,
+        liabilityConfirmed: _memberLiabilityConfirmed,
+        maxDetourMinutes:
+            int.tryParse(_memberMaxDetourController.text.trim()) ?? 15,
+        supportsBoosterSeats: _memberSupportsBooster,
       );
-    }
-  }
 
-  void _saveFamilyDetails() async {
-    final db = Provider.of<DatabaseService>(context, listen: false);
-    final matrix = Provider.of<MatrixService>(context, listen: false);
+      final existingMembers = await db.getFamilyMembers(familyRoomId);
+      await carpool.saveFamilyProfile(family, [...existingMembers, member]);
 
-    final userMatrixId = matrix.username.startsWith('@') ? matrix.username : '@${matrix.username}:matrix.org';
-    final name = _familyNameController.text.trim();
+      _memberNameController.clear();
+      _memberEmailController.clear();
+      _memberPhoneController.clear();
+      _memberEmergencyController.clear();
+      _memberMatrixIdController.clear();
 
-    if (name.isNotEmpty) {
-      final existingFamily = await db.getFamily(userMatrixId);
-      final updatedFamily = Family(
-        matrixId: userMatrixId,
-        familyName: name,
-        latitude: existingFamily?.latitude ?? 0.0,
-        longitude: existingFamily?.longitude ?? 0.0,
-        addressText: _familyAddressController.text.trim(),
-        lastUpdated: DateTime.now().millisecondsSinceEpoch,
-      );
-      final members = await db.getFamilyMembers(userMatrixId);
-      await matrix.saveFamilyProfile(updatedFamily, members);
-
-      await matrix.saveUserPreferences(notificationSound: _notificationSound);
       await _loadFamilyMembers();
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Family details and settings saved to database!')),
+          SnackBar(content: Text('Added $name to Family!')),
         );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to add family member: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _saveFamilyDetails() async {
+    final db = Provider.of<DatabaseService>(context, listen: false);
+    final session = Provider.of<MatrixSessionService>(context, listen: false);
+    final carpool = Provider.of<CarpoolMatrixService>(context, listen: false);
+
+    final name = _familyNameController.text.trim();
+    if (name.isEmpty) return;
+
+    try {
+      Family? existingFamily =
+          _familyRoomId != null && _familyRoomId!.isNotEmpty
+              ? await db.getFamily(_familyRoomId!)
+              : null;
+      existingFamily ??= await _ensureFamilySpace(carpool);
+      final familyRoomId = existingFamily.familyRoomId;
+
+      final updatedFamily = Family(
+        familyRoomId: familyRoomId,
+        familyName: name,
+        latitude: existingFamily.latitude,
+        longitude: existingFamily.longitude,
+        addressText: _familyAddressController.text.trim(),
+        lastUpdated: DateTime.now().millisecondsSinceEpoch,
+      );
+      final members = await db.getFamilyMembers(familyRoomId);
+      await carpool.saveFamilyProfile(updatedFamily, members);
+
+      await session.saveUserPreferences(notificationSound: _notificationSound);
+      await _loadFamilyMembers();
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Family details and settings saved to database!'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to save family details: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _startOutgoingEmojiVerification(
+    MatrixVerificationService verification, {
+    String? targetDeviceId,
+  }) async {
+    try {
+      final session = await verification.startEmojiVerification(
+        targetDeviceId: targetDeviceId,
+      );
+      if (!mounted) return;
+      await _openSasVerificationDialog(verification, session);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to start emoji verification: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _openSasVerificationDialog(
+    MatrixVerificationService verification,
+    SasVerificationSession initialSession,
+  ) async {
+    _openVerificationDialogSessionId = initialSession.sessionId;
+    try {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogCtx) => _SasVerificationDialog(
+          verificationService: verification,
+          initialSession: initialSession,
+        ),
+      );
+    } finally {
+      if (_openVerificationDialogSessionId == initialSession.sessionId) {
+        _openVerificationDialogSessionId = null;
       }
     }
   }
@@ -185,11 +393,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final matrix = Provider.of<MatrixService>(context);
+    final session = Provider.of<MatrixSessionService>(context);
+    final verification = Provider.of<MatrixVerificationService>(context);
 
     if (_isLoading) {
       return const Center(child: CircularProgressIndicator());
     }
+
+    final activeSas = verification.activeVerification;
+    final hasPendingSas = activeSas != null &&
+        activeSas.state != SasVerificationState.done &&
+        activeSas.state != SasVerificationState.canceled;
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(16.0),
@@ -209,22 +423,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('Signed in as: ${matrix.username}', style: const TextStyle(fontWeight: FontWeight.bold)),
-                  Text('Homeserver: ${matrix.homeserver}', style: TextStyle(color: theme.colorScheme.onSurfaceVariant)),
-                  if (matrix.deviceId.isNotEmpty)
-                    Text('Current Device ID: ${matrix.deviceId}', style: TextStyle(color: theme.colorScheme.onSurfaceVariant, fontSize: 12)),
+                  Text(
+                    'Signed in as: ${session.userId}',
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  Text(
+                    'Homeserver: ${session.homeserver}',
+                    style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
+                  ),
+                  if (session.deviceId.isNotEmpty)
+                    Text(
+                      'Current Device ID: ${session.deviceId}',
+                      style: TextStyle(
+                        color: theme.colorScheme.onSurfaceVariant,
+                        fontSize: 12,
+                      ),
+                    ),
                   const Divider(height: 24),
 
                   Text('Theme', style: theme.textTheme.labelLarge),
                   const SizedBox(height: 8),
                   SegmentedButton<String>(
                     segments: const [
-                      ButtonSegment(value: 'light', label: Text('Light'), icon: Icon(Icons.light_mode, size: 16)),
-                      ButtonSegment(value: 'dark', label: Text('Dark'), icon: Icon(Icons.dark_mode, size: 16)),
+                      ButtonSegment(
+                        value: 'light',
+                        label: Text('Light'),
+                        icon: Icon(Icons.light_mode, size: 16),
+                      ),
+                      ButtonSegment(
+                        value: 'dark',
+                        label: Text('Dark'),
+                        icon: Icon(Icons.dark_mode, size: 16),
+                      ),
                     ],
-                    selected: {matrix.themeMode == 'dark' ? 'dark' : 'light'},
+                    selected: {session.themeMode == 'dark' ? 'dark' : 'light'},
                     onSelectionChanged: (val) {
-                      matrix.saveUserPreferences(themeMode: val.first);
+                      session.saveUserPreferences(themeMode: val.first);
                     },
                   ),
                   const SizedBox(height: 16),
@@ -238,19 +472,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ButtonSegment(value: 'Mute', label: Text('Mute')),
                     ],
                     selected: {
-                      const {'Default', 'Chime', 'Mute'}.contains(matrix.notificationSound)
-                          ? matrix.notificationSound
+                      const {'Default', 'Chime', 'Mute'}
+                              .contains(session.notificationSound)
+                          ? session.notificationSound
                           : _notificationSound,
                     },
                     onSelectionChanged: (val) {
                       setState(() => _notificationSound = val.first);
-                      matrix.saveUserPreferences(notificationSound: val.first);
+                      session.saveUserPreferences(notificationSound: val.first);
                     },
                   ),
                   const SizedBox(height: 6),
                   Text(
                     'Theme and notification sound sync via Matrix account data (org.carpool.user_settings).',
-                    style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
                   ),
                 ],
               ),
@@ -266,8 +503,65 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 8),
 
-          // Unverified Session Warning Banner
-          if (!matrix.isCurrentDeviceVerified)
+          // Key Backup status card
+          Card(
+            margin: const EdgeInsets.only(bottom: 12),
+            child: ListTile(
+              leading: Icon(
+                verification.isKeyBackupEnabled
+                    ? Icons.cloud_done_outlined
+                    : Icons.cloud_off_outlined,
+                color: verification.isKeyBackupEnabled
+                    ? Colors.green
+                    : Colors.orange,
+              ),
+              title: Text(
+                verification.isKeyBackupEnabled
+                    ? 'Key Backup: Enabled'
+                    : 'Key Backup: Not Enabled',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              subtitle: Text(
+                verification.isKeyBackupEnabled
+                    ? 'Encrypted room keys are backed up on the homeserver and restored when unlocked.'
+                    : 'Enter your recovery key to unlock Secret Storage and restore encrypted room key backup.',
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+          ),
+
+          if (hasPendingSas)
+            Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.primaryContainer.withValues(alpha: 0.4),
+                border: Border.all(color: theme.colorScheme.primary),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.emoji_emotions_outlined,
+                      color: theme.colorScheme.primary),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      activeSas.isIncoming
+                          ? 'Incoming emoji verification from ${activeSas.userId}'
+                          : 'Emoji verification in progress with ${activeSas.userId}',
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () =>
+                        _openSasVerificationDialog(verification, activeSas),
+                    child: const Text('Open'),
+                  ),
+                ],
+              ),
+            ),
+
+          if (!verification.isCurrentDeviceVerified)
             Container(
               margin: const EdgeInsets.only(bottom: 12),
               padding: const EdgeInsets.all(14),
@@ -281,7 +575,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 children: [
                   Row(
                     children: [
-                      Icon(Icons.shield_outlined, color: Colors.amber.shade800, size: 22),
+                      Icon(Icons.shield_outlined,
+                          color: Colors.amber.shade800, size: 22),
                       const SizedBox(width: 10),
                       Expanded(
                         child: Text(
@@ -296,18 +591,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   const SizedBox(height: 6),
                   const Text(
-                    'Messages and location streaming may be unencrypted until this session is verified with your Matrix Security Key or Recovery Passphrase.',
+                    'Sensitive PII grants and Active Route GPS rooms require verified devices. Verify with your Recovery Key / Passphrase or SAS emoji verification.',
                     style: TextStyle(fontSize: 13),
                   ),
                   const SizedBox(height: 10),
-                  ElevatedButton.icon(
-                    onPressed: () => _showSecurityKeyVerificationDialog(matrix),
-                    icon: const Icon(Icons.vpn_key, size: 16),
-                    label: const Text('Verify with Security Key'),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.amber.shade800,
-                      foregroundColor: Colors.white,
-                    ),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      ElevatedButton.icon(
+                        onPressed: () =>
+                            _showSecurityKeyVerificationDialog(verification),
+                        icon: const Icon(Icons.vpn_key, size: 16),
+                        label: const Text('Verify with Security Key'),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.amber.shade800,
+                          foregroundColor: Colors.white,
+                        ),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: () =>
+                            _startOutgoingEmojiVerification(verification),
+                        icon: const Icon(Icons.emoji_emotions_outlined, size: 16),
+                        label: const Text('Verify with Emoji (SAS)'),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -322,23 +630,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text('Registered Sessions (${matrix.devices.length})', style: theme.textTheme.labelLarge),
+                      Text(
+                        'Registered Sessions (${verification.devices.length})',
+                        style: theme.textTheme.labelLarge,
+                      ),
                       IconButton(
                         icon: const Icon(Icons.refresh, size: 20),
-                        onPressed: () => matrix.fetchDevices(),
+                        onPressed: () => verification.refreshDevices(),
                         tooltip: 'Refresh Device List',
                       ),
                     ],
                   ),
                   const SizedBox(height: 8),
-                  if (matrix.devices.isEmpty)
+                  if (verification.devices.isEmpty)
                     const Text('No registered devices found.')
                   else
-                    ...matrix.devices.map((device) {
-                      final isCurrent = device.deviceId == matrix.deviceId || device.isCurrent;
+                    ...verification.devices.map((device) {
+                      final isCurrent =
+                          device.deviceId == session.deviceId || device.isCurrent;
                       Color statusColor = Colors.orange;
-                      if (device.verificationStatus == 'Verified') statusColor = Colors.green;
-                      if (device.verificationStatus == 'Blocked') statusColor = Colors.red;
+                      if (device.verificationStatus == 'Verified') {
+                        statusColor = Colors.green;
+                      }
+                      if (device.verificationStatus == 'Blocked') {
+                        statusColor = Colors.red;
+                      }
 
                       return Container(
                         margin: const EdgeInsets.only(bottom: 10),
@@ -360,7 +676,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               child: Icon(
                                 device.verificationStatus == 'Verified'
                                     ? Icons.verified_user
-                                    : (device.verificationStatus == 'Blocked' ? Icons.block : Icons.gpp_maybe),
+                                    : (device.verificationStatus == 'Blocked'
+                                        ? Icons.block
+                                        : Icons.gpp_maybe),
                                 color: statusColor,
                                 size: 22,
                               ),
@@ -375,23 +693,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                       Flexible(
                                         child: Text(
                                           device.displayName,
-                                          style: const TextStyle(fontWeight: FontWeight.bold),
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                          ),
                                         ),
                                       ),
                                       if (isCurrent) ...[
                                         const SizedBox(width: 6),
                                         Container(
-                                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 2,
+                                          ),
                                           decoration: BoxDecoration(
-                                            color: theme.colorScheme.primaryContainer,
-                                            borderRadius: BorderRadius.circular(4),
+                                            color: theme
+                                                .colorScheme.primaryContainer,
+                                            borderRadius:
+                                                BorderRadius.circular(4),
                                           ),
                                           child: Text(
                                             'This Device',
                                             style: TextStyle(
                                               fontSize: 10,
                                               fontWeight: FontWeight.bold,
-                                              color: theme.colorScheme.onPrimaryContainer,
+                                              color: theme.colorScheme
+                                                  .onPrimaryContainer,
                                             ),
                                           ),
                                         ),
@@ -401,15 +727,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   const SizedBox(height: 3),
                                   Text(
                                     'ID: ${device.deviceId} • Status: ${device.verificationStatus}',
-                                    style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant),
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color:
+                                          theme.colorScheme.onSurfaceVariant,
+                                    ),
                                   ),
-                                  if (device.lastSeenIp.isNotEmpty || device.lastSeenTs > 0) ...[
+                                  if (device.lastSeenIp.isNotEmpty ||
+                                      device.lastSeenTs > 0) ...[
                                     const SizedBox(height: 2),
                                     Text(
                                       _formatLastSeen(device),
                                       style: TextStyle(
                                         fontSize: 11,
-                                        color: theme.colorScheme.onSurfaceVariant,
+                                        color:
+                                            theme.colorScheme.onSurfaceVariant,
                                       ),
                                     ),
                                   ],
@@ -419,7 +751,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     style: TextStyle(
                                       fontSize: 11,
                                       fontFamily: 'monospace',
-                                      color: theme.colorScheme.onSurfaceVariant,
+                                      color:
+                                          theme.colorScheme.onSurfaceVariant,
                                     ),
                                   ),
                                 ],
@@ -429,34 +762,75 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               onSelected: (val) {
                                 switch (val) {
                                   case 'verify_key':
-                                    _showSecurityKeyVerificationDialog(matrix);
+                                    _showSecurityKeyVerificationDialog(
+                                      verification,
+                                    );
+                                    break;
+                                  case 'verify_emoji':
+                                    _startOutgoingEmojiVerification(
+                                      verification,
+                                      targetDeviceId:
+                                          isCurrent ? null : device.deviceId,
+                                    );
                                     break;
                                   case 'view_fingerprint':
                                     _showFingerprintDialog(device);
                                     break;
                                   case 'rename':
-                                    _showRenameDeviceDialog(matrix, device);
+                                    _showRenameDeviceDialog(
+                                      verification,
+                                      device,
+                                    );
                                     break;
                                   case 'block':
-                                    matrix.blockDevice(device.deviceId, true);
+                                    verification.blockDevice(
+                                      device.deviceId,
+                                      true,
+                                    );
                                     break;
                                   case 'unblock':
-                                    matrix.blockDevice(device.deviceId, false);
+                                    verification.blockDevice(
+                                      device.deviceId,
+                                      false,
+                                    );
                                     break;
                                   case 'delete':
-                                    _showDeleteDeviceConfirmationDialog(matrix, device, isCurrent);
+                                    _showDeleteDeviceConfirmationDialog(
+                                      verification,
+                                      device,
+                                      isCurrent,
+                                    );
                                     break;
                                 }
                               },
                               itemBuilder: (ctx) => [
-                                if (isCurrent && device.verificationStatus != 'Verified')
+                                if (isCurrent &&
+                                    device.verificationStatus != 'Verified')
                                   const PopupMenuItem(
                                     value: 'verify_key',
                                     child: Row(
                                       children: [
                                         Icon(Icons.vpn_key, size: 18),
                                         SizedBox(width: 8),
-                                        Expanded(child: Text('Verify with Security Key')),
+                                        Expanded(
+                                          child:
+                                              Text('Verify with Security Key'),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                if (device.verificationStatus != 'Verified')
+                                  const PopupMenuItem(
+                                    value: 'verify_emoji',
+                                    child: Row(
+                                      children: [
+                                        Icon(Icons.emoji_emotions_outlined,
+                                            size: 18),
+                                        SizedBox(width: 8),
+                                        Expanded(
+                                          child:
+                                              Text('Verify with Emoji (SAS)'),
+                                        ),
                                       ],
                                     ),
                                   ),
@@ -466,7 +840,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     children: [
                                       Icon(Icons.fingerprint, size: 18),
                                       SizedBox(width: 8),
-                                      Expanded(child: Text('View Fingerprint')),
+                                      Expanded(
+                                        child: Text('View Fingerprint'),
+                                      ),
                                     ],
                                   ),
                                 ),
@@ -485,7 +861,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     value: 'unblock',
                                     child: Row(
                                       children: [
-                                        Icon(Icons.check_circle_outline, size: 18, color: Colors.green),
+                                        Icon(Icons.check_circle_outline,
+                                            size: 18, color: Colors.green),
                                         SizedBox(width: 8),
                                         Expanded(child: Text('Unblock Device')),
                                       ],
@@ -496,7 +873,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     value: 'block',
                                     child: Row(
                                       children: [
-                                        Icon(Icons.block, size: 18, color: Colors.red),
+                                        Icon(Icons.block,
+                                            size: 18, color: Colors.red),
                                         SizedBox(width: 8),
                                         Expanded(child: Text('Block Device')),
                                       ],
@@ -506,12 +884,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   value: 'delete',
                                   child: Row(
                                     children: [
-                                      const Icon(Icons.delete_outline, size: 18, color: Colors.red),
+                                      const Icon(Icons.delete_outline,
+                                          size: 18, color: Colors.red),
                                       const SizedBox(width: 8),
                                       Expanded(
                                         child: Text(
-                                          isCurrent ? 'Sign Out This Device' : 'Log Out Device',
-                                          style: const TextStyle(color: Colors.red),
+                                          isCurrent
+                                              ? 'Sign Out This Device'
+                                              : 'Log Out Device',
+                                          style: const TextStyle(
+                                            color: Colors.red,
+                                          ),
                                         ),
                                       ),
                                     ],
@@ -543,7 +926,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('My Roles (Multi-Select)', style: theme.textTheme.labelLarge),
+                  Text('My Roles (Multi-Select)',
+                      style: theme.textTheme.labelLarge),
                   const SizedBox(height: 8),
                   Wrap(
                     spacing: 8,
@@ -575,6 +959,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  if (_familySpaceId != null && _familySpaceId!.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Text(
+                        'Family Space: $_familySpaceId',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  if (_familyRoomId != null && _familyRoomId!.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: Text(
+                        'Family Room: $_familyRoomId',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
                   TextField(
                     controller: _familyNameController,
                     decoration: const InputDecoration(
@@ -601,6 +1007,55 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       label: const Text('Save Family Details'),
                     ),
                   ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: _handleCreateOrSyncFamilySpace,
+                      icon: const Icon(Icons.workspaces_outline),
+                      label: const Text('Create / Sync Family Space'),
+                    ),
+                  ),
+                  const Divider(height: 24),
+                  Text(
+                    'Invite Parent or Child to Family Space',
+                    style: theme.textTheme.labelLarge,
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _inviteFamilyUserController,
+                    decoration: const InputDecoration(
+                      labelText: 'Member Matrix ID (@user:server)',
+                      border: OutlineInputBorder(),
+                      prefixIcon: Icon(Icons.person_add_alt),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  SegmentedButton<bool>(
+                    segments: const [
+                      ButtonSegment(
+                        value: true,
+                        label: Text('Parent (PL 100)'),
+                      ),
+                      ButtonSegment(
+                        value: false,
+                        label: Text('Child (PL 0)'),
+                      ),
+                    ],
+                    selected: {_inviteAsParent},
+                    onSelectionChanged: (val) {
+                      setState(() => _inviteAsParent = val.first);
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      onPressed: _handleInviteFamilyMember,
+                      icon: const Icon(Icons.send),
+                      label: const Text('Invite to Family'),
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -621,37 +1076,52 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   if (_familyMembers.isNotEmpty) ...[
-                    Text('Registered Family Members (${_familyMembers.length})', style: theme.textTheme.labelLarge),
+                    Text(
+                      'Registered Family Members (${_familyMembers.length})',
+                      style: theme.textTheme.labelLarge,
+                    ),
                     const SizedBox(height: 8),
-                    ..._familyMembers.map((m) => ListTile(
-                          leading: CircleAvatar(
-                            child: Text(m.name.isNotEmpty ? m.name[0].toUpperCase() : '?'),
+                    ..._familyMembers.map(
+                      (m) => ListTile(
+                        leading: CircleAvatar(
+                          child: Text(
+                            m.name.isNotEmpty ? m.name[0].toUpperCase() : '?',
                           ),
-                          title: Text(m.name),
-                          subtitle: Text(
-                            '${m.isAdult ? "Adult" : "Child"} • ${m.canDrive ? "Can Drive" : "Rider"}'
-                            '${m.email.isNotEmpty ? " • ${m.email}" : ""}'
-                            '${m.phone.isNotEmpty ? " • ${m.phone}" : ""}',
-                          ),
-                          trailing: IconButton(
-                            icon: const Icon(Icons.delete, color: Colors.red),
-                            onPressed: () async {
-                              final db = Provider.of<DatabaseService>(context, listen: false);
-                              final matrix = Provider.of<MatrixService>(context, listen: false);
-                              await db.deleteFamilyMember(m.memberId);
-                              final fam = await db.getFamily(m.matrixId);
-                              if (fam != null) {
-                                final remaining = await db.getFamilyMembers(m.matrixId);
-                                await matrix.saveFamilyProfile(fam, remaining);
-                              }
-                              await _loadFamilyMembers();
-                            },
-                          ),
-                        )),
+                        ),
+                        title: Text(m.name),
+                        subtitle: Text(
+                          '${m.isAdult ? "Adult" : "Child"} • ${m.canDrive ? "Can Drive" : "Rider"}'
+                          '${m.email.isNotEmpty ? " • ${m.email}" : ""}'
+                          '${m.phone.isNotEmpty ? " • ${m.phone}" : ""}',
+                        ),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.delete, color: Colors.red),
+                          onPressed: () async {
+                            final db = Provider.of<DatabaseService>(
+                              context,
+                              listen: false,
+                            );
+                            final carpool = Provider.of<CarpoolMatrixService>(
+                              context,
+                              listen: false,
+                            );
+                            await db.deleteFamilyMember(m.memberId);
+                            final fam = await db.getFamily(m.familyRoomId);
+                            if (fam != null) {
+                              final remaining =
+                                  await db.getFamilyMembers(m.familyRoomId);
+                              await carpool.saveFamilyProfile(fam, remaining);
+                            }
+                            await _loadFamilyMembers();
+                          },
+                        ),
+                      ),
+                    ),
                     const Divider(height: 24),
                   ],
 
-                  Text('Add Family Member Profile', style: theme.textTheme.labelLarge),
+                  Text('Add Family Member Profile',
+                      style: theme.textTheme.labelLarge),
                   const SizedBox(height: 8),
                   TextField(
                     controller: _memberNameController,
@@ -668,14 +1138,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         child: CheckboxListTile(
                           title: const Text('Adult Member'),
                           value: _memberIsAdult,
-                          onChanged: (val) => setState(() => _memberIsAdult = val ?? true),
+                          onChanged: (val) =>
+                              setState(() => _memberIsAdult = val ?? true),
                         ),
                       ),
                       Expanded(
                         child: CheckboxListTile(
                           title: const Text('Can Drive'),
                           value: _memberCanDrive,
-                          onChanged: (val) => setState(() => _memberCanDrive = val ?? false),
+                          onChanged: (val) =>
+                              setState(() => _memberCanDrive = val ?? false),
                         ),
                       ),
                     ],
@@ -718,7 +1190,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   if (_memberCanDrive) ...[
                     const SizedBox(height: 12),
-                    const Text('Driver Credentials & Preferences (Optional, US-210 & US-208)', style: TextStyle(fontWeight: FontWeight.bold)),
+                    const Text(
+                      'Driver Credentials & Preferences (Optional, US-210 & US-208)',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
                     const SizedBox(height: 8),
                     TextField(
                       controller: _memberLicenseController,
@@ -741,21 +1216,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     const SizedBox(height: 8),
                     CheckboxListTile(
                       contentPadding: EdgeInsets.zero,
-                      title: const Text('Active Vehicle Insurance Attestation (Optional)'),
+                      title: const Text(
+                        'Active Vehicle Insurance Attestation (Optional)',
+                      ),
                       value: _memberInsuranceAttestation,
-                      onChanged: (val) => setState(() => _memberInsuranceAttestation = val ?? false),
+                      onChanged: (val) => setState(
+                        () => _memberInsuranceAttestation = val ?? false,
+                      ),
                     ),
                     CheckboxListTile(
                       contentPadding: EdgeInsets.zero,
-                      title: const Text('Annual Liability Terms Confirmed (Optional)'),
+                      title: const Text(
+                        'Annual Liability Terms Confirmed (Optional)',
+                      ),
                       value: _memberLiabilityConfirmed,
-                      onChanged: (val) => setState(() => _memberLiabilityConfirmed = val ?? false),
+                      onChanged: (val) => setState(
+                        () => _memberLiabilityConfirmed = val ?? false,
+                      ),
                     ),
                     CheckboxListTile(
                       contentPadding: EdgeInsets.zero,
-                      title: const Text('Vehicle Supports Booster Seats (US-211)'),
+                      title: const Text(
+                        'Vehicle Supports Booster Seats (US-211)',
+                      ),
                       value: _memberSupportsBooster,
-                      onChanged: (val) => setState(() => _memberSupportsBooster = val ?? true),
+                      onChanged: (val) => setState(
+                        () => _memberSupportsBooster = val ?? true,
+                      ),
                     ),
                   ],
                   const SizedBox(height: 12),
@@ -776,7 +1263,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           SizedBox(
             width: double.infinity,
             child: OutlinedButton.icon(
-              onPressed: () => _showLogoutConfirmationDialog(matrix),
+              onPressed: () => _showLogoutConfirmationDialog(session),
               icon: const Icon(Icons.logout),
               label: const Text('Logout Session'),
               style: OutlinedButton.styleFrom(
@@ -798,7 +1285,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: ListTile(
               leading: const Icon(Icons.info_outline),
               title: const Text('About Carpool Coordinator'),
-              subtitle: const Text('Version ${AppInfo.appVersion} (${AppInfo.gitTag})'),
+              subtitle:
+                  const Text('Version ${AppInfo.appVersion} (${AppInfo.gitTag})'),
               trailing: const Icon(Icons.chevron_right),
               onTap: () => showAboutAppDialog(context),
             ),
@@ -820,10 +1308,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return 'Last seen: ${parts.join(' • ')}';
   }
 
-  Future<void> _showSecurityKeyVerificationDialog(MatrixService matrix) async {
+  Future<void> _showSecurityKeyVerificationDialog(
+    MatrixVerificationService verification,
+  ) async {
     final success = await showDialog<bool>(
       context: context,
-      builder: (dialogCtx) => _SecurityKeyVerificationDialog(matrix: matrix),
+      builder: (dialogCtx) =>
+          _SecurityKeyVerificationDialog(verificationService: verification),
     );
     if (success == true && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -850,21 +1341,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Device: ${device.displayName}', style: const TextStyle(fontWeight: FontWeight.bold)),
-            Text('Device ID: ${device.deviceId}', style: const TextStyle(fontSize: 12)),
+            Text(
+              'Device: ${device.displayName}',
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            Text(
+              'Device ID: ${device.deviceId}',
+              style: const TextStyle(fontSize: 12),
+            ),
             const SizedBox(height: 12),
-            const Text('Ed25519 Identity Key Fingerprint:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+            const Text(
+              'Ed25519 Identity Key Fingerprint:',
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+            ),
             const SizedBox(height: 6),
             Container(
               padding: const EdgeInsets.all(10),
               width: double.infinity,
               decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
+                color: Theme.of(context)
+                    .colorScheme
+                    .surfaceContainerHighest
+                    .withValues(alpha: 0.5),
                 borderRadius: BorderRadius.circular(6),
               ),
               child: SelectableText(
-                device.fingerprint.isNotEmpty ? device.fingerprint : 'Not published',
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 13, fontWeight: FontWeight.bold),
+                device.fingerprint.isNotEmpty
+                    ? device.fingerprint
+                    : 'Not published',
+                style: const TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 13,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
             ),
           ],
@@ -879,7 +1388,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  void _showRenameDeviceDialog(MatrixService matrix, MatrixDevice device) async {
+  Future<void> _showRenameDeviceDialog(
+    MatrixVerificationService verification,
+    MatrixDevice device,
+  ) async {
     final controller = TextEditingController(text: device.displayName);
     await showDialog(
       context: context,
@@ -902,7 +1414,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             onPressed: () async {
               final newName = controller.text.trim();
               if (newName.isNotEmpty) {
-                await matrix.renameDevice(device.deviceId, newName);
+                await verification.renameDevice(device.deviceId, newName);
               }
               if (ctx.mounted) Navigator.pop(ctx);
             },
@@ -914,14 +1426,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     controller.dispose();
   }
 
-  void _showLogoutConfirmationDialog(MatrixService matrix) {
-    final db = Provider.of<DatabaseService>(context, listen: false);
+  void _showLogoutConfirmationDialog(MatrixSessionService session) {
     showDialog(
       context: context,
       builder: (dialogCtx) => AlertDialog(
         title: const Text('Logout & Clear Local Cache'),
         content: const Text(
-          'Logging out will wipe all locally cached SQLite data on this device. '
+          'Logging out will wipe all locally cached SQLite data and encryption keys on this device. '
           'Your theme, notification preferences, family profile, organizations, '
           'circles, signups, chat, attendance, and announcements restore from Matrix on next login.',
         ),
@@ -937,8 +1448,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             onPressed: () async {
               Navigator.of(dialogCtx).pop();
-              await db.purgeAllData();
-              await matrix.logout();
+              await session.logout();
             },
             child: const Text('Logout & Clear'),
           ),
@@ -948,7 +1458,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   void _showDeleteDeviceConfirmationDialog(
-      MatrixService matrix, MatrixDevice device, bool isCurrent) {
+    MatrixVerificationService verification,
+    MatrixDevice device,
+    bool isCurrent,
+  ) {
     showDialog(
       context: context,
       builder: (dialogCtx) => AlertDialog(
@@ -970,7 +1483,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             onPressed: () async {
               Navigator.of(dialogCtx).pop();
-              await matrix.deleteDevice(device.deviceId);
+              await verification.deleteDevice(device.deviceId);
             },
             child: const Text('Confirm'),
           ),
@@ -981,9 +1494,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
 }
 
 class _SecurityKeyVerificationDialog extends StatefulWidget {
-  final MatrixService matrix;
+  final MatrixVerificationService verificationService;
 
-  const _SecurityKeyVerificationDialog({required this.matrix});
+  const _SecurityKeyVerificationDialog({required this.verificationService});
 
   @override
   State<_SecurityKeyVerificationDialog> createState() =>
@@ -1022,16 +1535,9 @@ class _SecurityKeyVerificationDialogState
     });
 
     try {
-      await widget.matrix.verifyCurrentDeviceWithSecurityKey(input);
+      await widget.verificationService.verifyWithRecoveryKeyOrPassphrase(input);
       if (!mounted) return;
       Navigator.of(context).pop(true);
-    } on MatrixSsssNotConfiguredException {
-      if (!mounted) return;
-      setState(() {
-        _isVerifying = false;
-        _errorMessage =
-            'No recovery key is set up for this account. Set one up in Element or Cinny first.';
-      });
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -1039,7 +1545,8 @@ class _SecurityKeyVerificationDialogState
         _errorMessage = e
             .toString()
             .replaceAll('Exception: ', '')
-            .replaceAll('FormatException: ', '');
+            .replaceAll('FormatException: ', '')
+            .replaceAll('Bad state: ', '');
       });
     }
   }
@@ -1060,7 +1567,7 @@ class _SecurityKeyVerificationDialogState
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'Enter your Matrix Recovery Key (Base58, e.g. from Element: "Es...") or Recovery Passphrase to verify this session and establish cryptographic trust.',
+              'Enter your Matrix Recovery Key (Base58, e.g. from Element: "Es...") or Recovery Passphrase to unlock Secret Storage, restore Key Backup, and verify this session.',
               style: TextStyle(fontSize: 13),
             ),
             const SizedBox(height: 16),
@@ -1072,7 +1579,7 @@ class _SecurityKeyVerificationDialogState
                 labelText: 'Security Key',
                 hintText: 'Es12 3456 ... or passphrase',
                 helperText:
-                    'Enter your recovery key (48 characters, starts with Es) or recovery passphrase.',
+                    'Enter your recovery key or recovery passphrase to restore key backup.',
                 helperMaxLines: 2,
                 border: const OutlineInputBorder(),
                 prefixIcon: const Icon(Icons.lock_reset),
@@ -1116,6 +1623,214 @@ class _SecurityKeyVerificationDialogState
                 )
               : const Text('Verify Session'),
         ),
+      ],
+    );
+  }
+}
+
+class _SasVerificationDialog extends StatefulWidget {
+  final MatrixVerificationService verificationService;
+  final SasVerificationSession initialSession;
+
+  const _SasVerificationDialog({
+    required this.verificationService,
+    required this.initialSession,
+  });
+
+  @override
+  State<_SasVerificationDialog> createState() => _SasVerificationDialogState();
+}
+
+class _SasVerificationDialogState extends State<_SasVerificationDialog> {
+  late SasVerificationSession _session;
+  StreamSubscription<SasVerificationSession>? _updatesSub;
+  bool _isBusy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _session = widget.initialSession;
+    _updatesSub = widget.verificationService.verificationUpdates.listen((s) {
+      if (!mounted || s.sessionId != _session.sessionId) return;
+      setState(() => _session = s);
+    });
+  }
+
+  @override
+  void dispose() {
+    _updatesSub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _confirm() async {
+    setState(() => _isBusy = true);
+    try {
+      await widget.verificationService.confirmEmojiMatch(_session);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Verification failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  Future<void> _cancel() async {
+    setState(() => _isBusy = true);
+    try {
+      await widget.verificationService.cancelVerification(_session);
+    } finally {
+      if (mounted) Navigator.of(context).pop();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final subtitle = _session.isIncoming
+        ? 'Incoming verification from ${_session.userId}${_session.deviceId != null ? ' (${_session.deviceId})' : ''}'
+        : 'Verifying with ${_session.userId}${_session.deviceId != null ? ' (${_session.deviceId})' : ''}';
+
+    return AlertDialog(
+      title: const Row(
+        children: [
+          Icon(Icons.emoji_emotions_outlined, color: Colors.blue),
+          SizedBox(width: 8),
+          Expanded(child: Text('Emoji Verification (SAS)')),
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              subtitle,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 16),
+            if (_session.state == SasVerificationState.waitingAccept)
+              const Row(
+                children: [
+                  SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  SizedBox(width: 12),
+                  Expanded(
+                    child: Text('Waiting for the other device to accept...'),
+                  ),
+                ],
+              )
+            else if (_session.state == SasVerificationState.askAccept)
+              const Text(
+                'Accept this verification request to compare matching emojis on both devices.',
+              )
+            else if (_session.state == SasVerificationState.waitingSas)
+              const Row(
+                children: [
+                  SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  SizedBox(width: 12),
+                  Expanded(child: Text('Waiting for verification emojis...')),
+                ],
+              )
+            else if (_session.state == SasVerificationState.askSas) ...[
+              const Text(
+                'Confirm that these emojis match in the same order on your other device:',
+                style: TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                alignment: WrapAlignment.center,
+                children: _session.emojis
+                    .map(
+                      (item) => Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            item.emoji,
+                            style: const TextStyle(fontSize: 28),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            item.name,
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                        ],
+                      ),
+                    )
+                    .toList(),
+              ),
+            ] else if (_session.state == SasVerificationState.done)
+              const Row(
+                children: [
+                  Icon(Icons.verified_user, color: Colors.green, size: 28),
+                  SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Device verified successfully!',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        color: Colors.green,
+                      ),
+                    ),
+                  ),
+                ],
+              )
+            else if (_session.state == SasVerificationState.error)
+              Text(
+                _session.errorReason ?? 'Verification failed.',
+                style: TextStyle(color: theme.colorScheme.error),
+              )
+            else
+              const Text('Verification canceled.'),
+          ],
+        ),
+      ),
+      actions: [
+        if (_session.state == SasVerificationState.done ||
+            _session.state == SasVerificationState.error ||
+            _session.state == SasVerificationState.canceled)
+          ElevatedButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(
+              _session.state == SasVerificationState.done ? 'Done' : 'Close',
+            ),
+          )
+        else if (_session.state == SasVerificationState.askAccept) ...[
+          TextButton(
+            onPressed: _isBusy ? null : _cancel,
+            child: const Text('Decline'),
+          ),
+          ElevatedButton(
+            onPressed: _isBusy ? null : _confirm,
+            child: const Text('Accept'),
+          ),
+        ] else if (_session.state == SasVerificationState.askSas) ...[
+          TextButton(
+            onPressed: _isBusy ? null : _cancel,
+            child: const Text("They Don't Match"),
+          ),
+          ElevatedButton(
+            onPressed: _isBusy ? null : _confirm,
+            child: const Text('They Match'),
+          ),
+        ] else
+          TextButton(
+            onPressed: _isBusy ? null : _cancel,
+            child: const Text('Cancel'),
+          ),
       ],
     );
   }

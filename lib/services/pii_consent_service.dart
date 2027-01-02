@@ -554,6 +554,23 @@ class PiiConsentService extends ChangeNotifier {
     return status;
   }
 
+  /// Returns all hydrated outgoing grant statuses for ([familyRoomId], [circleRoomId]).
+  Future<List<PiiGrantStatus>> listGrantsForCircle({
+    required String familyRoomId,
+    required String circleRoomId,
+  }) async {
+    final cleanFamilyId = _requireNonEmpty(familyRoomId, 'familyRoomId');
+    final cleanCircleId = _requireNonEmpty(circleRoomId, 'circleRoomId');
+    await _hydrateOutgoingGrants(familyRoomId: cleanFamilyId);
+    return _activeGrants.values
+        .where(
+          (g) =>
+              g.familyRoomId == cleanFamilyId &&
+              g.circleRoomId == cleanCircleId,
+        )
+        .toList();
+  }
+
   /// Returns `true` iff an active grant includes [PiiField.addressCoords] for
   /// ([circleRoomId], [memberId], [driverUserId]).
   Future<bool> hasRequiredConsent({
