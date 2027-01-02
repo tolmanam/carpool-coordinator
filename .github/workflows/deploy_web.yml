@@ -46,6 +46,26 @@ jobs:
       - name: Setup Web SQLite (WASM & Worker)
         run: dart run sqflite_common_ffi_web:setup
 
+      - name: Setup Vodozemac WASM
+        run: |
+          set -euo pipefail
+          version=$(awk '/^  vodozemac:$/{found=1} found && /^    version:/{gsub(/"/, "", $2); print $2; exit}' pubspec.lock)
+          if [ -z "$version" ]; then
+            echo "Could not find locked vodozemac version in pubspec.lock" >&2
+            exit 1
+          fi
+          base="https://github.com/famedly/dart-vodozemac/releases/download/v${version}"
+          curl -fsSLO "$base/vodozemac-web.zip"
+          expected=$(curl -fsSL "$base/SHA256SUMS" | awk '$2 == "vodozemac-web.zip" { print $1 }')
+          if [ -z "$expected" ]; then
+            echo "Could not find vodozemac-web.zip checksum in SHA256SUMS for v${version}" >&2
+            exit 1
+          fi
+          echo "$expected  vodozemac-web.zip" | sha256sum -c -
+          rm -rf web/pkg
+          unzip -q vodozemac-web.zip -d web/pkg
+          rm vodozemac-web.zip
+
       - name: Build Flutter Web
         run: |
           BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
