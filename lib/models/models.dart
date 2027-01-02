@@ -1,5 +1,124 @@
+import 'dart:convert';
+
+enum PiiField {
+  addressCoords,
+  medicalNotes,
+  emergencyContact;
+
+  String get wireName => _wireNames[this]!;
+
+  static const Map<PiiField, String> _wireNames = {
+    PiiField.addressCoords: 'address_coords',
+    PiiField.medicalNotes: 'medical_notes',
+    PiiField.emergencyContact: 'emergency_contact',
+  };
+
+  static final Map<String, PiiField> _byName = {
+    for (final entry in _wireNames.entries) entry.value: entry.key,
+    for (final field in PiiField.values) field.name: field,
+  };
+
+  static PiiField? tryParse(String value) => _byName[value];
+}
+
+/// Consent-gated PII cache entry received by a driver from a family's PII Grant room.
+/// Stored in `consented_pii_cache`, isolated from `cached_families` and `cached_family_members`.
+class ConsentedPiiRecord {
+  final String familyRoomId;
+  final String circleRoomId;
+  final String memberId;
+  final String driverUserId;
+  final Set<PiiField> grantedFields;
+  final String addressText;
+  final double? latitude;
+  final double? longitude;
+  final String custodyScheduleJson;
+  final String medicalNotes;
+  final String emergencyContact;
+  final int updatedAt;
+
+  ConsentedPiiRecord({
+    required this.familyRoomId,
+    required this.circleRoomId,
+    required this.memberId,
+    required this.driverUserId,
+    Set<PiiField> grantedFields = const {},
+    this.addressText = '',
+    this.latitude,
+    this.longitude,
+    this.custodyScheduleJson = '',
+    this.medicalNotes = '',
+    this.emergencyContact = '',
+    this.updatedAt = 0,
+  }) : grantedFields = Set.unmodifiable(grantedFields);
+
+  Map<String, dynamic> toMap() {
+    final hasAddress = grantedFields.contains(PiiField.addressCoords);
+    final hasMedical = grantedFields.contains(PiiField.medicalNotes);
+    final hasEmergency = grantedFields.contains(PiiField.emergencyContact);
+    final sortedFieldNames = grantedFields.map((f) => f.wireName).toList()
+      ..sort();
+
+    return {
+      'family_room_id': familyRoomId,
+      'circle_room_id': circleRoomId,
+      'member_id': memberId,
+      'driver_user_id': driverUserId,
+      'granted_fields': jsonEncode(sortedFieldNames),
+      'address_text': hasAddress ? addressText : '',
+      'latitude': hasAddress ? latitude : null,
+      'longitude': hasAddress ? longitude : null,
+      'custody_schedule_json': hasAddress ? custodyScheduleJson : '',
+      'medical_notes': hasMedical ? medicalNotes : '',
+      'emergency_contact': hasEmergency ? emergencyContact : '',
+      'updated_at': updatedAt,
+    };
+  }
+
+  factory ConsentedPiiRecord.fromMap(Map<String, dynamic> map) {
+    final fields = _parseGrantedFields(map['granted_fields']);
+    final hasAddress = fields.contains(PiiField.addressCoords);
+    final hasMedical = fields.contains(PiiField.medicalNotes);
+    final hasEmergency = fields.contains(PiiField.emergencyContact);
+
+    return ConsentedPiiRecord(
+      familyRoomId: map['family_room_id'] as String,
+      circleRoomId: map['circle_room_id'] as String,
+      memberId: map['member_id'] as String,
+      driverUserId: map['driver_user_id'] as String,
+      grantedFields: fields,
+      addressText: hasAddress ? (map['address_text'] as String? ?? '') : '',
+      latitude: hasAddress ? (map['latitude'] as num?)?.toDouble() : null,
+      longitude: hasAddress ? (map['longitude'] as num?)?.toDouble() : null,
+      custodyScheduleJson:
+          hasAddress ? (map['custody_schedule_json'] as String? ?? '') : '',
+      medicalNotes: hasMedical ? (map['medical_notes'] as String? ?? '') : '',
+      emergencyContact:
+          hasEmergency ? (map['emergency_contact'] as String? ?? '') : '',
+      updatedAt: map['updated_at'] as int? ?? 0,
+    );
+  }
+
+  static Set<PiiField> _parseGrantedFields(dynamic raw) {
+    final Iterable<dynamic> items;
+    if (raw is String) {
+      if (raw.trim().isEmpty) return const {};
+      final decoded = jsonDecode(raw);
+      items = decoded is Iterable ? decoded : const [];
+    } else if (raw is Iterable) {
+      items = raw;
+    } else {
+      return const {};
+    }
+    return items
+        .map((e) => PiiField.tryParse(e.toString()))
+        .whereType<PiiField>()
+        .toSet();
+  }
+}
+
 class Family {
-  final String matrixId;
+  final String familyRoomId;
   final String familyName;
   final double latitude;
   final double longitude;
@@ -7,7 +126,7 @@ class Family {
   final int lastUpdated;
 
   Family({
-    required this.matrixId,
+    required this.familyRoomId,
     required this.familyName,
     required this.latitude,
     required this.longitude,
@@ -16,7 +135,7 @@ class Family {
   });
 
   Map<String, dynamic> toMap() => {
-        'matrix_id': matrixId,
+        'family_room_id': familyRoomId,
         'family_name': familyName,
         'latitude': latitude,
         'longitude': longitude,
@@ -25,7 +144,7 @@ class Family {
       };
 
   factory Family.fromMap(Map<String, dynamic> map) => Family(
-        matrixId: map['matrix_id'] as String,
+        familyRoomId: map['family_room_id'] as String,
         familyName: map['family_name'] as String,
         latitude: (map['latitude'] as num).toDouble(),
         longitude: (map['longitude'] as num).toDouble(),
@@ -36,7 +155,7 @@ class Family {
 
 class FamilyMember {
   final String memberId;
-  final String matrixId; // Family matrix_id link
+  final String familyRoomId; // Family room ID link
   final String name;
   final String role; // 'parent', 'child', 'helper'
   final bool isAdult;
@@ -59,7 +178,7 @@ class FamilyMember {
 
   FamilyMember({
     required this.memberId,
-    required this.matrixId,
+    required this.familyRoomId,
     required this.name,
     required this.role,
     this.isAdult = true,
@@ -83,7 +202,7 @@ class FamilyMember {
 
   Map<String, dynamic> toMap() => {
         'member_id': memberId,
-        'matrix_id': matrixId,
+        'family_room_id': familyRoomId,
         'name': name,
         'role': role,
         'is_adult': isAdult ? 1 : 0,
@@ -107,7 +226,7 @@ class FamilyMember {
 
   factory FamilyMember.fromMap(Map<String, dynamic> map) => FamilyMember(
         memberId: map['member_id'] as String,
-        matrixId: map['matrix_id'] as String,
+        familyRoomId: map['family_room_id'] as String,
         name: map['name'] as String,
         role: map['role'] as String,
         isAdult: map['is_adult'] == 1 || map['is_adult'] == true || map['role'] == 'parent' || map['role'] == 'helper',
@@ -136,7 +255,6 @@ class Organization {
   final String icalFeedUrl;
   final String matrixSpaceId;
   final String homeserverUrl;
-  final bool locationPrivacyEnforced;
   final String additionalIcalFeedsJson;
 
   Organization({
@@ -145,7 +263,6 @@ class Organization {
     required this.icalFeedUrl,
     this.matrixSpaceId = '',
     this.homeserverUrl = 'https://matrix.org',
-    this.locationPrivacyEnforced = false,
     this.additionalIcalFeedsJson = '',
   });
 
@@ -155,7 +272,6 @@ class Organization {
         'ical_feed_url': icalFeedUrl,
         'matrix_space_id': matrixSpaceId,
         'homeserver_url': homeserverUrl,
-        'location_privacy_enforced': locationPrivacyEnforced ? 1 : 0,
         'additional_ical_feeds_json': additionalIcalFeedsJson,
       };
 
@@ -165,7 +281,6 @@ class Organization {
         icalFeedUrl: map['ical_feed_url'] as String? ?? '',
         matrixSpaceId: map['matrix_space_id'] as String? ?? '',
         homeserverUrl: map['homeserver_url'] as String? ?? 'https://matrix.org',
-        locationPrivacyEnforced: map['location_privacy_enforced'] == 1 || map['location_privacy_enforced'] == true,
         additionalIcalFeedsJson: map['additional_ical_feeds_json'] as String? ?? '',
       );
 }
@@ -207,12 +322,14 @@ class OrganizationParticipant {
   final String orgId;
   final String memberId;
   final String circleId;
+  final String circleRoomId;
 
   OrganizationParticipant({
     required this.id,
     required this.orgId,
     required this.memberId,
     this.circleId = '',
+    this.circleRoomId = '',
   });
 
   Map<String, dynamic> toMap() => {
@@ -220,6 +337,7 @@ class OrganizationParticipant {
         'org_id': orgId,
         'member_id': memberId,
         'circle_id': circleId,
+        'circle_room_id': circleRoomId,
       };
 
   factory OrganizationParticipant.fromMap(Map<String, dynamic> map) => OrganizationParticipant(
@@ -227,6 +345,7 @@ class OrganizationParticipant {
         orgId: map['org_id'] as String,
         memberId: map['member_id'] as String,
         circleId: map['circle_id'] as String? ?? '',
+        circleRoomId: map['circle_room_id'] as String? ?? '',
       );
 }
 
@@ -341,6 +460,7 @@ class LocalIcalEvent {
 class Signup {
   final String id;
   final String scheduleId;
+  final String circleRoomId;
   final int eventTimestamp;
   final String memberId;
   final String role;   // 'rider' | 'driver'
@@ -356,6 +476,7 @@ class Signup {
   Signup({
     required this.id,
     required this.scheduleId,
+    this.circleRoomId = '',
     required this.eventTimestamp,
     required this.memberId,
     required this.role,
@@ -372,6 +493,7 @@ class Signup {
   Map<String, dynamic> toMap() => {
         'id': id,
         'schedule_id': scheduleId,
+        'circle_room_id': circleRoomId,
         'event_timestamp': eventTimestamp,
         'member_id': memberId,
         'role': role,
@@ -388,6 +510,7 @@ class Signup {
   factory Signup.fromMap(Map<String, dynamic> map) => Signup(
         id: map['id'] as String,
         scheduleId: map['schedule_id'] as String,
+        circleRoomId: map['circle_room_id'] as String? ?? '',
         eventTimestamp: map['event_timestamp'] as int,
         memberId: map['member_id'] as String,
         role: map['role'] as String,
@@ -405,6 +528,7 @@ class Signup {
 class AttendanceRecord {
   final String id;
   final String scheduleId;
+  final String circleRoomId;
   final int eventTimestamp;
   final String memberId;
   final String checkInType; // 'pickup' | 'dropoff'
@@ -414,6 +538,7 @@ class AttendanceRecord {
   AttendanceRecord({
     required this.id,
     required this.scheduleId,
+    this.circleRoomId = '',
     required this.eventTimestamp,
     required this.memberId,
     required this.checkInType,
@@ -424,6 +549,7 @@ class AttendanceRecord {
   Map<String, dynamic> toMap() => {
         'id': id,
         'schedule_id': scheduleId,
+        'circle_room_id': circleRoomId,
         'event_timestamp': eventTimestamp,
         'member_id': memberId,
         'check_in_type': checkInType,
@@ -434,6 +560,7 @@ class AttendanceRecord {
   factory AttendanceRecord.fromMap(Map<String, dynamic> map) => AttendanceRecord(
         id: map['id'] as String,
         scheduleId: map['schedule_id'] as String,
+        circleRoomId: map['circle_room_id'] as String? ?? '',
         eventTimestamp: map['event_timestamp'] as int,
         memberId: map['member_id'] as String,
         checkInType: map['check_in_type'] as String,
@@ -445,6 +572,7 @@ class AttendanceRecord {
 class Announcement {
   final String id;
   final String scheduleId;
+  final String circleRoomId;
   final String title;
   final String message;
   final bool isUrgent;
@@ -453,6 +581,7 @@ class Announcement {
   Announcement({
     required this.id,
     required this.scheduleId,
+    this.circleRoomId = '',
     required this.title,
     required this.message,
     this.isUrgent = false,
@@ -462,6 +591,7 @@ class Announcement {
   Map<String, dynamic> toMap() => {
         'id': id,
         'schedule_id': scheduleId,
+        'circle_room_id': circleRoomId,
         'title': title,
         'message': message,
         'is_urgent': isUrgent ? 1 : 0,
@@ -471,6 +601,7 @@ class Announcement {
   factory Announcement.fromMap(Map<String, dynamic> map) => Announcement(
         id: map['id'] as String,
         scheduleId: map['schedule_id'] as String,
+        circleRoomId: map['circle_room_id'] as String? ?? '',
         title: map['title'] as String,
         message: map['message'] as String,
         isUrgent: map['is_urgent'] == 1 || map['is_urgent'] == true,

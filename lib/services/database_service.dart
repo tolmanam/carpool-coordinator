@@ -41,7 +41,7 @@ class DatabaseService extends ChangeNotifier {
 
         await db.execute('''
           CREATE TABLE cached_families (
-            matrix_id TEXT PRIMARY KEY,
+            family_room_id TEXT PRIMARY KEY,
             family_name TEXT NOT NULL,
             latitude REAL NOT NULL,
             longitude REAL NOT NULL,
@@ -53,7 +53,7 @@ class DatabaseService extends ChangeNotifier {
         await db.execute('''
           CREATE TABLE cached_family_members (
             member_id TEXT PRIMARY KEY,
-            matrix_id TEXT NOT NULL,
+            family_room_id TEXT NOT NULL,
             name TEXT NOT NULL,
             role TEXT NOT NULL,
             is_adult INTEGER DEFAULT 1,
@@ -73,7 +73,7 @@ class DatabaseService extends ChangeNotifier {
             max_detour_minutes INTEGER DEFAULT 15,
             supports_booster_seats INTEGER DEFAULT 1,
             booster_capacity INTEGER DEFAULT 2,
-            FOREIGN KEY (matrix_id) REFERENCES cached_families (matrix_id) ON DELETE CASCADE
+            FOREIGN KEY (family_room_id) REFERENCES cached_families (family_room_id) ON DELETE CASCADE
           )
         ''');
 
@@ -84,7 +84,6 @@ class DatabaseService extends ChangeNotifier {
             ical_feed_url TEXT,
             matrix_space_id TEXT,
             homeserver_url TEXT DEFAULT 'https://matrix.org',
-            location_privacy_enforced INTEGER DEFAULT 0,
             additional_ical_feeds_json TEXT
           )
         ''');
@@ -105,7 +104,8 @@ class DatabaseService extends ChangeNotifier {
             id TEXT PRIMARY KEY,
             org_id TEXT NOT NULL,
             member_id TEXT NOT NULL,
-            circle_id TEXT
+            circle_id TEXT,
+            circle_room_id TEXT
           )
         ''');
 
@@ -147,6 +147,7 @@ class DatabaseService extends ChangeNotifier {
           CREATE TABLE cached_signups (
             id TEXT PRIMARY KEY,
             schedule_id TEXT NOT NULL,
+            circle_room_id TEXT,
             event_timestamp INTEGER NOT NULL,
             member_id TEXT NOT NULL,
             role TEXT NOT NULL,
@@ -165,6 +166,7 @@ class DatabaseService extends ChangeNotifier {
           CREATE TABLE cached_attendance_records (
             id TEXT PRIMARY KEY,
             schedule_id TEXT NOT NULL,
+            circle_room_id TEXT,
             event_timestamp INTEGER NOT NULL,
             member_id TEXT NOT NULL,
             check_in_type TEXT NOT NULL,
@@ -177,6 +179,7 @@ class DatabaseService extends ChangeNotifier {
           CREATE TABLE cached_announcements (
             id TEXT PRIMARY KEY,
             schedule_id TEXT NOT NULL,
+            circle_room_id TEXT,
             title TEXT NOT NULL,
             message TEXT NOT NULL,
             is_urgent INTEGER DEFAULT 0,
@@ -200,9 +203,28 @@ class DatabaseService extends ChangeNotifier {
           CREATE TABLE cached_pending_events (
             id TEXT PRIMARY KEY,
             event_type TEXT NOT NULL,
+            room_id TEXT NOT NULL,
             schedule_id TEXT NOT NULL,
             payload_json TEXT NOT NULL,
             created_at INTEGER NOT NULL
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE consented_pii_cache (
+            family_room_id TEXT NOT NULL,
+            circle_room_id TEXT NOT NULL,
+            member_id TEXT NOT NULL,
+            driver_user_id TEXT NOT NULL,
+            granted_fields TEXT NOT NULL,
+            address_text TEXT,
+            latitude REAL,
+            longitude REAL,
+            custody_schedule_json TEXT,
+            medical_notes TEXT,
+            emergency_contact TEXT,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (family_room_id, circle_room_id, member_id, driver_user_id)
           )
         ''');
       },
@@ -320,11 +342,11 @@ class DatabaseService extends ChangeNotifier {
   }
 
   // --- Families & Members CRUD ---
-  Future<Family?> getFamily(String matrixId) async {
+  Future<Family?> getFamily(String familyRoomId) async {
     final res = await db.query(
       'cached_families',
-      where: 'matrix_id = ?',
-      whereArgs: [matrixId],
+      where: 'family_room_id = ?',
+      whereArgs: [familyRoomId],
     );
     if (res.isNotEmpty) {
       return Family.fromMap(res.first);
@@ -341,11 +363,11 @@ class DatabaseService extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<List<FamilyMember>> getFamilyMembers(String matrixId) async {
+  Future<List<FamilyMember>> getFamilyMembers(String familyRoomId) async {
     final res = await db.query(
       'cached_family_members',
-      where: 'matrix_id = ?',
-      whereArgs: [matrixId],
+      where: 'family_room_id = ?',
+      whereArgs: [familyRoomId],
     );
     return res.map((m) => FamilyMember.fromMap(m)).toList();
   }
@@ -485,13 +507,112 @@ class DatabaseService extends ChangeNotifier {
     notifyListeners();
   }
 
-  // --- Pending Events CRUD (Offline Queueing) ---
-  Future<void> insertPendingEvent(String id, String eventType, String scheduleId, String payloadJson) async {
+  // --- Consented PII Cache CRUD (Driver-Side Isolated Cache) ---
+  Future<void> upsertConsentedPii(ConsentedPiiRecord record) async {
+    await db.insert(
+      'consented_pii_cache',
+      record.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    notifyListeners();
+  }
+
+  Future<List<ConsentedPiiRecord>> getConsentedPiiForCircle(String circleRoomId) async {
+    final res = await db.query(
+      'consented_pii_cache',
+      where: 'circle_room_id = ?',
+      whereArgs: [circleRoomId],
+    );
+    return res.map((m) => ConsentedPiiRecord.fromMap(m)).toList();
+  }
+
+  Future<ConsentedPiiRecord?> getConsentedPii({
+    required String circleRoomId,
+    required String memberId,
+    required String driverUserId,
+  }) async {
+    final res = await db.query(
+      'consented_pii_cache',
+      where: 'circle_room_id = ? AND member_id = ? AND driver_user_id = ?',
+      whereArgs: [circleRoomId, memberId, driverUserId],
+      orderBy: 'updated_at DESC',
+    );
+    if (res.isNotEmpty) {
+      return ConsentedPiiRecord.fromMap(res.first);
+    }
+    return null;
+  }
+
+  Future<void> deleteConsentedPiiForCircle(String circleRoomId) async {
+    await db.delete(
+      'consented_pii_cache',
+      where: 'circle_room_id = ?',
+      whereArgs: [circleRoomId],
+    );
+    notifyListeners();
+  }
+
+  Future<void> deleteConsentedPiiForGrant({
+    required String familyRoomId,
+    required String circleRoomId,
+    required String driverUserId,
+  }) async {
+    await db.delete(
+      'consented_pii_cache',
+      where: 'family_room_id = ? AND circle_room_id = ? AND driver_user_id = ?',
+      whereArgs: [familyRoomId, circleRoomId, driverUserId],
+    );
+    notifyListeners();
+  }
+
+  Future<void> replaceConsentedPiiForGrant({
+    required String familyRoomId,
+    required String circleRoomId,
+    required String driverUserId,
+    required List<ConsentedPiiRecord> records,
+  }) async {
+    for (final record in records) {
+      if (record.familyRoomId != familyRoomId ||
+          record.circleRoomId != circleRoomId ||
+          record.driverUserId != driverUserId) {
+        throw ArgumentError(
+          'ConsentedPiiRecord scope mismatch for grant ($familyRoomId, $circleRoomId, $driverUserId)',
+        );
+      }
+    }
+
+    await db.transaction((txn) async {
+      await txn.delete(
+        'consented_pii_cache',
+        where: 'family_room_id = ? AND circle_room_id = ? AND driver_user_id = ?',
+        whereArgs: [familyRoomId, circleRoomId, driverUserId],
+      );
+      for (final record in records) {
+        if (record.grantedFields.isEmpty) continue;
+        await txn.insert(
+          'consented_pii_cache',
+          record.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+    notifyListeners();
+  }
+
+  // --- Pending Events CRUD (Active Drive Dead-Zone Queueing) ---
+  Future<void> insertPendingEvent(
+    String id,
+    String eventType,
+    String roomId,
+    String scheduleId,
+    String payloadJson,
+  ) async {
     await db.insert(
       'cached_pending_events',
       {
         'id': id,
         'event_type': eventType,
+        'room_id': roomId,
         'schedule_id': scheduleId,
         'payload_json': payloadJson,
         'created_at': DateTime.now().millisecondsSinceEpoch,
@@ -574,6 +695,7 @@ class DatabaseService extends ChangeNotifier {
     await db.delete('cached_pending_events');
     await db.delete('cached_attendance_records');
     await db.delete('cached_announcements');
+    await db.delete('consented_pii_cache');
     await db.delete('local_settings');
     notifyListeners();
   }
