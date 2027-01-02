@@ -1538,4 +1538,511 @@ void main() {
       expect(notifyCount, 0);
     });
   });
+
+  group('Review Fixes Regression Suite', () {
+    test(
+      'handles M_FORBIDDEN on non-joined leave/ban/invite rooms using persisted scope metadata',
+      () async {
+        gateway.forbidStateOnNonJoinedRooms = true;
+
+        final activeGrant = await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords},
+        );
+        await gateway.joinRoomAs(driver2, activeGrant.grantRoomId);
+        await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords},
+        );
+
+        // Driver ingests active grant (persists roomId -> scope locally).
+        final driverDb = await switchToUser(driver2);
+        final driverService = PiiConsentService(
+          gateway: gateway,
+          dbService: driverDb,
+        );
+        driverService.startGrantSyncIngestion();
+        await _pumpEventLoop();
+        expect(await driverDb.getConsentedPiiForCircle(circleRoomId), hasLength(1));
+
+        // Driver is kicked/revoked offline -> getRoomState on 'leave' room throws M_FORBIDDEN.
+        driverService.dispose();
+        await restoreParent();
+        await parentService.revokeConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          driverUserId: driver2,
+        );
+
+        final switchTmp = await switchToUser(driver2);
+        await switchTmp.db.close();
+        final restartedDriverService = PiiConsentService(
+          gateway: gateway,
+          dbService: driverDb,
+        );
+        restartedDriverService.startGrantSyncIngestion();
+        await _pumpEventLoop();
+        expect(await driverDb.getConsentedPiiForCircle(circleRoomId), isEmpty);
+
+        // Driver leaves circle while invited to a grant room with forbidStateOnNonJoinedRooms.
+        restartedDriverService.dispose();
+        await restoreParent();
+        final inviteOnlyGrant = await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: otherCircleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords},
+        );
+        final switchTmp2 = await switchToUser(driver2);
+        await switchTmp2.db.close();
+        final driverLeaveService = PiiConsentService(
+          gateway: gateway,
+          dbService: driverDb,
+        );
+        await driverLeaveService.handleDriverLeftCircle(
+          otherCircleRoomId,
+          driver2,
+        );
+        // Should complete without throwing M_FORBIDDEN even for unjoined invite room.
+        expect(await driverDb.getConsentedPiiForCircle(otherCircleRoomId), isEmpty);
+        expect(inviteOnlyGrant.grantRoomId, isNotEmpty);
+
+        driverLeaveService.dispose();
+        await driverDb.db.close();
+      },
+    );
+
+    test(
+      'delayed redaction or pii_revoke from older revoked room never wipes active re-grant cache',
+      () async {
+        final oldGrant = await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords},
+        );
+        await gateway.joinRoomAs(driver2, oldGrant.grantRoomId);
+        await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords},
+        );
+        await parentService.revokeConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          driverUserId: driver2,
+        );
+
+        final newGrant = await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords, PiiField.medicalNotes},
+        );
+        await gateway.joinRoomAs(driver2, newGrant.grantRoomId);
+        await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords, PiiField.medicalNotes},
+        );
+
+        final driverDb = await switchToUser(driver2);
+        final driverService = PiiConsentService(
+          gateway: gateway,
+          dbService: driverDb,
+        );
+        driverService.startGrantSyncIngestion();
+        await _pumpEventLoop();
+        expect(
+          (await driverDb.getConsentedPiiForCircle(circleRoomId)).single.medicalNotes,
+          'Peanut allergy',
+        );
+
+        // Delayed revoke & redaction arrive for old revoked room (driver not joined).
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$delayed_revoke_old',
+          roomId: oldGrant.grantRoomId,
+          senderId: parent1,
+          type: carpoolPiiRevokeEventType,
+          content: {
+            'grant_room_id': oldGrant.grantRoomId,
+            'family_room_id': familyRoomId,
+            'circle_room_id': circleRoomId,
+            'driver_user_id': driver2,
+          },
+          timestampMs: DateTime.now().millisecondsSinceEpoch + 5000,
+        ));
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$delayed_redact_old',
+          roomId: oldGrant.grantRoomId,
+          senderId: parent1,
+          type: 'm.room.redaction',
+          content: const {},
+          timestampMs: DateTime.now().millisecondsSinceEpoch + 6000,
+          redactsEventId: r'$evt_old',
+        ));
+        await _pumpEventLoop();
+
+        final afterLeftEvents =
+            await driverDb.getConsentedPiiForCircle(circleRoomId);
+        expect(afterLeftEvents, hasLength(1));
+        expect(afterLeftEvents.single.medicalNotes, 'Peanut allergy');
+
+        // Even if driver is still joined to oldGrant (revoked), newGrant wins.
+        await gateway.joinRoomAs(driver2, oldGrant.grantRoomId);
+        await _pumpEventLoop();
+        final afterStillJoinedRevoked =
+            await driverDb.getConsentedPiiForCircle(circleRoomId);
+        expect(afterStillJoinedRevoked, hasLength(1));
+        expect(afterStillJoinedRevoked.single.medicalNotes, 'Peanut allergy');
+
+        driverService.dispose();
+        await driverDb.db.close();
+      },
+    );
+
+    test(
+      'rejects empty senderId, missing/non-string scope fields, mismatched grant_room_id, and empty gateway.userId',
+      () async {
+        final room = await gateway.createRoom(
+          name: 'Carpool PII Grant',
+          roomType: carpoolPiiGrantRoomType,
+          enableEncryption: true,
+          initialState: {
+            carpoolPiiGrantMetaStateEvent: {
+              'family_room_id': familyRoomId,
+              'circle_room_id': circleRoomId,
+              'driver_user_id': driver2,
+            },
+          },
+        );
+        await gateway.joinRoomAs(driver2, room);
+
+        // Missing grant_room_id
+        await gateway.sendTimelineEvent(room, carpoolPiiGrantEventType, {
+          'family_room_id': familyRoomId,
+          'circle_room_id': circleRoomId,
+          'driver_user_id': driver2,
+          'updated_at': 100,
+          'children': {
+            'child_bad1': {
+              'granted_fields': ['address_coords'],
+              'address_text': 'MISSING GRANT ROOM ID',
+            },
+          },
+        });
+        // Mismatched grant_room_id
+        await gateway.sendTimelineEvent(room, carpoolPiiGrantEventType, {
+          'grant_room_id': '!wrong_room:example.org',
+          'family_room_id': familyRoomId,
+          'circle_room_id': circleRoomId,
+          'driver_user_id': driver2,
+          'updated_at': 200,
+          'children': {
+            'child_bad2': {
+              'granted_fields': ['address_coords'],
+              'address_text': 'WRONG GRANT ROOM ID',
+            },
+          },
+        });
+        // Non-string family_room_id
+        await gateway.sendTimelineEvent(room, carpoolPiiGrantEventType, {
+          'grant_room_id': room,
+          'family_room_id': 12345,
+          'circle_room_id': circleRoomId,
+          'driver_user_id': driver2,
+          'updated_at': 300,
+          'children': {
+            'child_bad3': {
+              'granted_fields': ['address_coords'],
+              'address_text': 'NON STRING FAMILY',
+            },
+          },
+        });
+        // Missing circle_room_id & non-string driver_user_id
+        await gateway.sendTimelineEvent(room, carpoolPiiGrantEventType, {
+          'grant_room_id': room,
+          'family_room_id': familyRoomId,
+          'driver_user_id': true,
+          'updated_at': 400,
+          'children': {
+            'child_bad4': {
+              'granted_fields': ['address_coords'],
+              'address_text': 'BAD CIRCLE/DRIVER',
+            },
+          },
+        });
+
+        // Empty senderId event with all 4 valid scope fields.
+        await gateway.logout();
+        await gateway.sendTimelineEvent(room, carpoolPiiGrantEventType, {
+          'grant_room_id': room,
+          'family_room_id': familyRoomId,
+          'circle_room_id': circleRoomId,
+          'driver_user_id': driver2,
+          'updated_at': 500,
+          'children': {
+            'child_empty_sender': {
+              'granted_fields': ['address_coords'],
+              'address_text': 'EMPTY SENDER',
+            },
+          },
+        });
+
+        // Empty gateway.userId must NOT ingest or purge pre-existing rows.
+        final loggedOutDb = await openIsolatedDb('logged_out');
+        await loggedOutDb.upsertConsentedPii(ConsentedPiiRecord(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'keep_me',
+          driverUserId: driver2,
+          grantedFields: const {PiiField.addressCoords},
+          addressText: 'KEEP',
+          updatedAt: 1,
+        ));
+        final loggedOutService = PiiConsentService(
+          gateway: gateway,
+          dbService: loggedOutDb,
+        );
+        loggedOutService.startGrantSyncIngestion();
+        await loggedOutService.handleDriverLeftCircle(circleRoomId, driver2);
+        await _pumpEventLoop();
+        expect(await loggedOutDb.getConsentedPiiForCircle(circleRoomId), hasLength(1));
+        loggedOutService.dispose();
+        await loggedOutDb.db.close();
+
+        // Driver ingests -> ALL 5 invalid events must be rejected.
+        final driverDb = await switchToUser(driver2);
+        final driverService = PiiConsentService(
+          gateway: gateway,
+          dbService: driverDb,
+        );
+        driverService.startGrantSyncIngestion();
+        await _pumpEventLoop();
+        expect(await driverDb.getConsentedPiiForCircle(circleRoomId), isEmpty);
+        driverService.dispose();
+        await driverDb.db.close();
+      },
+    );
+
+    test(
+      'hydrates pending awaitingDriverJoin/awaitingDriverVerification grants across restart and checks all grants in hasRequiredConsent',
+      () async {
+        final pending = await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver1,
+          fields: const {PiiField.addressCoords},
+        );
+        expect(pending.state, GrantDeliveryState.awaitingDriverJoin);
+
+        // Recreate service (simulated restart) before driver joins.
+        final restarted = PiiConsentService(
+          gateway: gateway,
+          dbService: parentDb,
+        );
+        final reusedAfterRestart = await restarted.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver1,
+          fields: const {PiiField.addressCoords, PiiField.medicalNotes},
+        );
+        expect(reusedAfterRestart.grantRoomId, pending.grantRoomId);
+        expect(reusedAfterRestart.state, GrantDeliveryState.awaitingDriverJoin);
+
+        // Join driver unverified, restart again, verify revokeConsent cleans it up.
+        await gateway.joinRoomAs(driver1, pending.grantRoomId);
+        final restartedAgain = PiiConsentService(
+          gateway: gateway,
+          dbService: parentDb,
+        );
+        await restartedAgain.revokeConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          driverUserId: driver1,
+        );
+        expect(await gateway.getJoinedMembers(pending.grantRoomId), isEmpty);
+
+        // Multi-grant hasRequiredConsent: family 1 grants only medicalNotes for
+        // child_a (does not contain child_shared), while family 2 grants
+        // addressCoords for child_shared to the same driver/circle.
+        final family2RoomId = await gateway.createRoom(
+          name: 'Other Family',
+          roomType: carpoolFamilyRoomType,
+          enableEncryption: true,
+        );
+        await _seedFamily(
+          db: parentDb,
+          familyRoomId: family2RoomId,
+          familyName: 'Other Family',
+          members: [
+            FamilyMember(
+              memberId: 'child_shared',
+              familyRoomId: family2RoomId,
+              name: 'Shared Child',
+              role: 'child',
+              isAdult: false,
+            ),
+          ],
+        );
+
+        final g1 = await restartedAgain.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.medicalNotes},
+        );
+        await gateway.joinRoomAs(driver2, g1.grantRoomId);
+        await restartedAgain.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.medicalNotes},
+        );
+
+        final g2 = await restartedAgain.grantOrUpdateChildConsent(
+          familyRoomId: family2RoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_shared',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords},
+        );
+        await gateway.joinRoomAs(driver2, g2.grantRoomId);
+        await restartedAgain.grantOrUpdateChildConsent(
+          familyRoomId: family2RoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_shared',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords},
+        );
+
+        final freshChecker = PiiConsentService(
+          gateway: gateway,
+          dbService: parentDb,
+        );
+        expect(
+          await freshChecker.hasRequiredConsent(
+            circleRoomId: circleRoomId,
+            memberId: 'child_shared',
+            driverUserId: driver2,
+          ),
+          isTrue,
+        );
+
+        freshChecker.dispose();
+        restartedAgain.dispose();
+        restarted.dispose();
+      },
+    );
+
+    test(
+      'does not re-invite already-invited co-parents when repeating subspace/grant calls',
+      () async {
+        gateway.failInviteIfAlreadyInvited = true;
+
+        final spaceId =
+            await parentService.ensureFamilyGrantsSubspace(familyRoomId);
+        final reusedSpaceId =
+            await parentService.ensureFamilyGrantsSubspace(familyRoomId);
+        expect(reusedSpaceId, spaceId);
+
+        final g1 = await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords},
+        );
+        final g2 = await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords, PiiField.medicalNotes},
+        );
+        expect(g2.grantRoomId, g1.grantRoomId);
+      },
+    );
+
+    test(
+      'transient kick or redact failure keeps parent in room and grant tracked for retry',
+      () async {
+        final created = await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords},
+        );
+        await gateway.joinRoomAs(driver2, created.grantRoomId);
+        await parentService.grantOrUpdateChildConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          memberId: 'child_a',
+          driverUserId: driver2,
+          fields: const {PiiField.addressCoords},
+        );
+
+        // Transient redact failure must throw and leave parent in room.
+        gateway.nextRedactError = Exception('500 Transient redact error');
+        await expectLater(
+          parentService.revokeConsent(
+            familyRoomId: familyRoomId,
+            circleRoomId: circleRoomId,
+            driverUserId: driver2,
+          ),
+          throwsException,
+        );
+        expect(
+          await gateway.getJoinedMembers(created.grantRoomId),
+          containsAll([parent1, driver2]),
+        );
+
+        // Transient kick failure must throw, keep parent in room, and NOT call leave.
+        gateway.nextKickError = Exception('502 Transient kick error');
+        await expectLater(
+          parentService.revokeConsent(
+            familyRoomId: familyRoomId,
+            circleRoomId: circleRoomId,
+            driverUserId: driver2,
+          ),
+          throwsException,
+        );
+        expect(
+          await gateway.getJoinedMembers(created.grantRoomId),
+          containsAll([parent1, driver2]),
+        );
+
+        // Retry completes revocation cleanly without duplicate pii_revoke events.
+        await parentService.revokeConsent(
+          familyRoomId: familyRoomId,
+          circleRoomId: circleRoomId,
+          driverUserId: driver2,
+        );
+        expect(await gateway.getJoinedMembers(created.grantRoomId), isEmpty);
+        final revokes = await gateway.readTimelineEvents(
+          created.grantRoomId,
+          eventTypes: const [carpoolPiiRevokeEventType],
+        );
+        expect(revokes, hasLength(1));
+      },
+    );
+  });
 }

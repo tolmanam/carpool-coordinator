@@ -35,6 +35,20 @@ class FakeMatrixGateway implements MatrixGateway {
   /// Optional error thrown by [logout].
   Object? nextLogoutError;
 
+  /// Optional error thrown by the next [kick] call.
+  Object? nextKickError;
+
+  /// Optional error thrown by the next [redactEvent] call.
+  Object? nextRedactError;
+
+  /// When true, [getRoomState] throws `M_FORBIDDEN` for non-joined rooms,
+  /// matching Synapse `/rooms/{roomId}/state/...` semantics.
+  bool forbidStateOnNonJoinedRooms = false;
+
+  /// When true, [invite] throws `M_FORBIDDEN` if the user is already invited
+  /// or joined in the room.
+  bool failInviteIfAlreadyInvited = false;
+
   /// Optional user ID returned by [loginToken].
   String nextTokenUserId = '@sso_user:example.org';
 
@@ -580,7 +594,11 @@ class FakeMatrixGateway implements MatrixGateway {
     String eventType, {
     String stateKey = '',
   }) async {
-    final content = _requireRoom(roomId).stateEvents[eventType]?[stateKey];
+    final room = _requireRoom(roomId);
+    if (forbidStateOnNonJoinedRooms && room.memberships[_userId] != 'join') {
+      throw Exception('M_FORBIDDEN: User $_userId is not joined to room $roomId');
+    }
+    final content = room.stateEvents[eventType]?[stateKey];
     return content == null ? null : Map<String, dynamic>.from(content);
   }
 
@@ -683,6 +701,11 @@ class FakeMatrixGateway implements MatrixGateway {
     String eventId, {
     String? reason,
   }) async {
+    final error = nextRedactError;
+    if (error != null) {
+      nextRedactError = null;
+      throw error;
+    }
     final room = _requireRoom(roomId);
     final idx = room.timeline.indexWhere((e) => e.eventId == eventId);
     if (idx != -1) {
@@ -757,6 +780,9 @@ class FakeMatrixGateway implements MatrixGateway {
   Future<void> invite(String roomId, String userId) async {
     final room = _requireRoom(roomId);
     final prev = room.memberships[userId];
+    if (failInviteIfAlreadyInvited && (prev == 'invite' || prev == 'join')) {
+      throw Exception('M_FORBIDDEN: $userId is already in the room ($prev).');
+    }
     room.memberships[userId] = 'invite';
     room.pendingKnocks.remove(userId);
     _memberEventsController.add(GatewayMemberEvent(
@@ -770,6 +796,11 @@ class FakeMatrixGateway implements MatrixGateway {
 
   @override
   Future<void> kick(String roomId, String userId, {String? reason}) async {
+    final error = nextKickError;
+    if (error != null) {
+      nextKickError = null;
+      throw error;
+    }
     final room = _requireRoom(roomId);
     final prev = room.memberships[userId];
     room.memberships[userId] = 'leave';
@@ -821,6 +852,16 @@ class FakeMatrixGateway implements MatrixGateway {
         .memberships
         .entries
         .where((e) => e.value == 'join')
+        .map((e) => e.key)
+        .toList();
+  }
+
+  @override
+  Future<List<String>> getInvitedMembers(String roomId) async {
+    return _requireRoom(roomId)
+        .memberships
+        .entries
+        .where((e) => e.value == 'invite')
         .map((e) => e.key)
         .toList();
   }

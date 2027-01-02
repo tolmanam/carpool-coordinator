@@ -272,6 +272,7 @@ abstract class MatrixGateway {
   Future<void> approveKnock(String roomId, String userId);
   Future<void> rejectKnock(String roomId, String userId, {String? reason});
   Future<List<String>> getJoinedMembers(String roomId);
+  Future<List<String>> getInvitedMembers(String roomId);
   Future<void> setSpaceChild(
     String spaceId,
     String childRoomId, {
@@ -759,6 +760,11 @@ class SdkMatrixGateway implements MatrixGateway {
     String eventType, {
     String stateKey = '',
   }) async {
+    final room = client.getRoomById(matrix.RoomId(roomId));
+    if (room != null && room.membership != matrix.Membership.join) {
+      final cached = room.getState(eventType, stateKey);
+      return cached == null ? null : Map<String, dynamic>.from(cached.content);
+    }
     try {
       final content = await client.getRoomStateWithKey(
         matrix.RoomId(roomId),
@@ -768,6 +774,10 @@ class SdkMatrixGateway implements MatrixGateway {
       return Map<String, dynamic>.from(content);
     } on matrix.MatrixException catch (e) {
       if (e.error == matrix.MatrixError.M_NOT_FOUND) return null;
+      if (e.error == matrix.MatrixError.M_FORBIDDEN && room != null) {
+        final cached = room.getState(eventType, stateKey);
+        return cached == null ? null : Map<String, dynamic>.from(cached.content);
+      }
       rethrow;
     }
   }
@@ -993,6 +1003,17 @@ class SdkMatrixGateway implements MatrixGateway {
   Future<List<String>> getJoinedMembers(String roomId) async {
     final users = await _requireRoom(roomId).requestParticipants(
       [matrix.Membership.join],
+      false,
+      null,
+      true,
+    );
+    return users.map((u) => u.id).toList();
+  }
+
+  @override
+  Future<List<String>> getInvitedMembers(String roomId) async {
+    final users = await _requireRoom(roomId).requestParticipants(
+      [matrix.Membership.invite],
       false,
       null,
       true,
