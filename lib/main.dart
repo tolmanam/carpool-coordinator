@@ -51,14 +51,15 @@ void main() async {
 
   carpoolMatrixService.onMemberLeftCircle = (circleRoomId, userId) async {
     await piiConsentService.handleDriverLeftCircle(circleRoomId, userId);
-    final familyRoomId = carpoolMatrixService.activeFamilyRoomId;
-    if (userId == gateway.userId &&
-        familyRoomId != null &&
-        familyRoomId.isNotEmpty) {
-      await piiConsentService.handleFamilyLeftCircle(
-        familyRoomId,
-        circleRoomId,
-      );
+    if (userId == gateway.userId) {
+      final familyRoomId = carpoolMatrixService.activeFamilyRoomId ??
+          await carpoolMatrixService.hydrateActiveFamilyRoom();
+      if (familyRoomId != null && familyRoomId.isNotEmpty) {
+        await piiConsentService.handleFamilyLeftCircle(
+          familyRoomId,
+          circleRoomId,
+        );
+      }
     }
   };
   carpoolMatrixService.onFamilyProfileSaved = (family, members) =>
@@ -85,6 +86,9 @@ void main() async {
   piiConsentService.startGrantSyncIngestion();
 
   await sessionService.loadSession();
+  if (sessionService.isLoggedIn) {
+    await carpoolMatrixService.hydrateActiveFamilyRoom();
+  }
 
   runApp(
     MultiProvider(

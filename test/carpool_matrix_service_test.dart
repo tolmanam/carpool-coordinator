@@ -1496,5 +1496,124 @@ void main() {
         expect(signup.transferredFromDriverId, isEmpty);
       },
     );
+
+    test(
+      'hydrateActiveFamilyRoom restores activeFamilyRoomId/SpaceId on restart without creating rooms or borrowing unrelated cached families',
+      () async {
+        final createdFamily = await service.createOrGetFamilySpace('Lee Family');
+        final createdSpaceId = service.activeFamilySpaceId;
+
+        // Simulate app restart with fresh CarpoolMatrixService instance.
+        final restartedService = CarpoolMatrixService(
+          gateway: gateway,
+          dbService: dbService,
+        );
+        addTearDown(restartedService.dispose);
+        expect(restartedService.activeFamilyRoomId, isNull);
+        expect(restartedService.activeFamilySpaceId, isNull);
+
+        restartedService.startSyncIngestion();
+        final hydrated = await restartedService.hydrateActiveFamilyRoom();
+        expect(hydrated, createdFamily.familyRoomId);
+        expect(restartedService.activeFamilyRoomId, createdFamily.familyRoomId);
+        expect(restartedService.activeFamilySpaceId, createdSpaceId);
+
+        // Fresh gateway with only an unrelated cached_families row must stay null.
+        final isolatedGateway = FakeMatrixGateway();
+        await isolatedGateway.loginPassword(
+          username: '@new:matrix.example.org',
+          password: 'pw',
+          homeserverUrl: 'https://matrix.example.org',
+        );
+        final isolatedDb = DatabaseService();
+        await isolatedDb.initDatabase(inMemoryPath: inMemoryDatabasePath);
+        await isolatedDb.insertFamily(Family(
+          familyRoomId: '!unrelated:matrix.example.org',
+          familyName: 'Other Family',
+          latitude: 1.0,
+          longitude: 2.0,
+          addressText: 'Elsewhere',
+          lastUpdated: 0,
+        ));
+        final isolatedService = CarpoolMatrixService(
+          gateway: isolatedGateway,
+          dbService: isolatedDb,
+        );
+        addTearDown(() async {
+          isolatedService.dispose();
+          isolatedGateway.dispose();
+          await isolatedDb.db.close();
+        });
+        expect(await isolatedService.hydrateActiveFamilyRoom(), isNull);
+        expect(isolatedService.activeFamilyRoomId, isNull);
+      },
+    );
+
+    test(
+      'sendSignup, signup ingestion, claim, and transfer persist authoritative ownerUserId',
+      () async {
+        service.startSyncIngestion();
+        final org = await service.createOrganization('Owner MXID Org', '');
+        final circle = await service.createCircleForOrg(org.orgId, 'U10', '');
+
+        final sent = await service.sendSignup(
+          circleRoomId: circle.matrixRoomId,
+          scheduleId: org.orgId,
+          memberId: 'member_self_1',
+          role: 'driver',
+          status: 'scheduled',
+          eventTimestamp: 9000,
+        );
+        expect(sent.ownerUserId, gateway.userId);
+        final storedSent = (await dbService.getSignupsByEvent(org.orgId, 9000))
+            .singleWhere((s) => s.memberId == 'member_self_1');
+        expect(storedSent.ownerUserId, gateway.userId);
+
+        gateway.emitRoomEvent(GatewayRoomEvent(
+          eventId: r'$su_ext_owner',
+          roomId: circle.matrixRoomId,
+          senderId: '@otherparent:matrix.example.org',
+          type: carpoolSignupEventType,
+          content: {
+            'circle_room_id': circle.matrixRoomId,
+            'schedule_id': org.orgId,
+            'member_id': 'member_456',
+            'owner_user_id': '@spoofed:matrix.example.org',
+            'role': 'rider',
+            'status': 'requested',
+            'event_timestamp': 9000,
+          },
+          timestampMs: 9001,
+        ));
+        await _pumpEventLoop();
+
+        var ext = (await dbService.getSignupsByEvent(org.orgId, 9000))
+            .singleWhere((s) => s.memberId == 'member_456');
+        expect(ext.ownerUserId, '@otherparent:matrix.example.org');
+
+        await service.claimPassengerRide(
+          circleRoomId: circle.matrixRoomId,
+          scheduleId: org.orgId,
+          eventTimestamp: 9000,
+          passengerMemberId: 'member_456',
+          driverMemberId: 'member_self_1',
+        );
+        ext = (await dbService.getSignupsByEvent(org.orgId, 9000))
+            .singleWhere((s) => s.memberId == 'member_456');
+        expect(ext.ownerUserId, '@otherparent:matrix.example.org');
+
+        await service.transferRouteSegment(
+          circleRoomId: circle.matrixRoomId,
+          scheduleId: org.orgId,
+          eventTimestamp: 9000,
+          fromDriverId: 'member_self_1',
+          toDriverId: 'member_backup',
+          passengerMemberIds: const ['member_456'],
+        );
+        ext = (await dbService.getSignupsByEvent(org.orgId, 9000))
+            .singleWhere((s) => s.memberId == 'member_456');
+        expect(ext.ownerUserId, '@otherparent:matrix.example.org');
+      },
+    );
   });
 }

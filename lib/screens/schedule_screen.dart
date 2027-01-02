@@ -523,13 +523,18 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
 
         // Enforce parental consent gate before confirming onto another driver's route.
         final driverMember = _memberById[driverSignup.memberId];
-        final isOwnFamilyDriver = driverMember != null &&
-            childMember.familyRoomId.isNotEmpty &&
-            driverMember.familyRoomId == childMember.familyRoomId;
+        final isOwnFamilyDriver =
+            (driverSignup.ownerUserId.isNotEmpty &&
+                driverSignup.ownerUserId == session.userId) ||
+            (driverMember != null &&
+                childMember.familyRoomId.isNotEmpty &&
+                driverMember.familyRoomId == childMember.familyRoomId);
         if (!isOwnFamilyDriver) {
-          final driverUserId = (driverMember?.memberMatrixId.isNotEmpty == true)
-              ? driverMember!.memberMatrixId
-              : driverSignup.memberId;
+          final driverUserId = driverSignup.ownerUserId.isNotEmpty
+              ? driverSignup.ownerUserId
+              : (driverMember?.memberMatrixId.isNotEmpty == true
+                  ? driverMember!.memberMatrixId
+                  : driverSignup.memberId);
           final hasConsent = await piiConsent.hasRequiredConsent(
             circleRoomId: circleRoomId,
             memberId: childMember.memberId,
@@ -601,9 +606,12 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     );
 
     final passengerMember = _memberById[passengerSignup.memberId];
-    final isOwnFamilyPassenger = passengerMember != null &&
-        parentMember.familyRoomId.isNotEmpty &&
-        passengerMember.familyRoomId == parentMember.familyRoomId;
+    final isOwnFamilyPassenger =
+        (passengerSignup.ownerUserId.isNotEmpty &&
+            passengerSignup.ownerUserId == session.userId) ||
+        (passengerMember != null &&
+            parentMember.familyRoomId.isNotEmpty &&
+            passengerMember.familyRoomId == parentMember.familyRoomId);
 
     // Enforce parental consent gate before allowing a driver to claim another family's rider.
     if (!isOwnFamilyPassenger) {
@@ -629,7 +637,9 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
         : null;
 
     LocationCoord? candidate;
-    if (isOwnFamilyPassenger && passengerMember.familyRoomId.isNotEmpty) {
+    if (isOwnFamilyPassenger &&
+        passengerMember != null &&
+        passengerMember.familyRoomId.isNotEmpty) {
       final passengerFamily = await db.getFamily(passengerMember.familyRoomId);
       if (passengerFamily != null &&
           !(passengerFamily.latitude == 0.0 &&

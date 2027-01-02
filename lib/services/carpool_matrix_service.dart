@@ -103,6 +103,61 @@ class CarpoolMatrixService extends ChangeNotifier {
   String? get activeFamilySpaceId => _activeFamilySpaceId;
   String? get activeFamilyRoomId => _activeFamilyRoomId;
 
+  /// Hydrates [activeFamilySpaceId] and [activeFamilyRoomId] from joined
+  /// `org.carpool.family_space` / `org.carpool.family_room` rooms without
+  /// creating any room or falling back to unrelated cached families.
+  Future<String?> hydrateActiveFamilyRoom() async {
+    if (_activeFamilyRoomId != null && _activeFamilyRoomId!.isNotEmpty) {
+      return _activeFamilyRoomId;
+    }
+    if (_disposed || !gateway.isLoggedIn) {
+      return null;
+    }
+
+    try {
+      final joinedRooms = await gateway.listRooms(memberships: const ['join']);
+      for (final room in joinedRooms) {
+        if (room.isSpace) _knownSpaceIds.add(room.roomId);
+        if (room.roomType != null && room.roomType!.isNotEmpty) {
+          _knownRoomTypes[room.roomId] = room.roomType!;
+        }
+      }
+
+      final existingSpace = joinedRooms
+          .where((r) => r.isSpace && r.roomType == carpoolFamilySpaceType)
+          .firstOrNull;
+      final candidateRooms = joinedRooms
+          .where((r) => !r.isSpace && r.roomType == carpoolFamilyRoomType)
+          .toList();
+
+      String? familyRoomId;
+      if (existingSpace != null) {
+        _activeFamilySpaceId = existingSpace.roomId;
+        for (final candidate in candidateRooms) {
+          final link = await gateway.getRoomState(
+            existingSpace.roomId,
+            'm.space.child',
+            stateKey: candidate.roomId,
+          );
+          if (link != null) {
+            familyRoomId = candidate.roomId;
+            break;
+          }
+        }
+      }
+      familyRoomId ??= candidateRooms.firstOrNull?.roomId;
+
+      if (familyRoomId != null && familyRoomId.isNotEmpty) {
+        _activeFamilyRoomId = familyRoomId;
+        _notifyIfAlive();
+      }
+      return familyRoomId;
+    } catch (e) {
+      debugPrint('Error hydrating active Family Room: $e');
+      return _activeFamilyRoomId;
+    }
+  }
+
   CarpoolMatrixService({
     required this.gateway,
     required this.dbService,
@@ -833,6 +888,7 @@ class CarpoolMatrixService extends ChangeNotifier {
       circleRoomId: circleRoomId,
       eventTimestamp: eventTimestamp,
       memberId: memberId,
+      ownerUserId: gateway.userId,
       role: role,
       status: status,
       seatCapacity: seatCapacity,
@@ -1355,6 +1411,7 @@ class CarpoolMatrixService extends ChangeNotifier {
             circleRoomId: circleRoomId,
             eventTimestamp: eventTimestamp,
             memberId: memberId,
+            ownerUserId: event.senderId,
             role: content['role'] as String? ?? 'rider',
             status: content['status'] as String? ?? 'scheduled',
             seatCapacity: (content['seat_capacity'] as num?)?.toInt() ?? 4,
@@ -1598,6 +1655,7 @@ class CarpoolMatrixService extends ChangeNotifier {
           circleRoomId: circleRoomId,
           eventTimestamp: s.eventTimestamp,
           memberId: s.memberId,
+          ownerUserId: s.ownerUserId,
           role: s.role,
           status: 'claimed',
           seatCapacity: s.seatCapacity,
@@ -1636,6 +1694,7 @@ class CarpoolMatrixService extends ChangeNotifier {
           circleRoomId: circleRoomId,
           eventTimestamp: s.eventTimestamp,
           memberId: s.memberId,
+          ownerUserId: s.ownerUserId,
           role: s.role,
           status: 'claimed',
           seatCapacity: s.seatCapacity,

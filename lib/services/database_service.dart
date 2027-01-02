@@ -150,6 +150,7 @@ class DatabaseService extends ChangeNotifier {
             circle_room_id TEXT,
             event_timestamp INTEGER NOT NULL,
             member_id TEXT NOT NULL,
+            owner_user_id TEXT,
             role TEXT NOT NULL,
             status TEXT NOT NULL,
             seat_capacity INTEGER DEFAULT 4,

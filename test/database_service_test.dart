@@ -123,6 +123,7 @@ void main() {
         circleRoomId: '!circle_1:matrix.org',
         eventTimestamp: ts1,
         memberId: 'm1',
+        ownerUserId: '@driver:matrix.org',
         role: 'driver',
         status: 'scheduled',
       ));
@@ -148,7 +149,11 @@ void main() {
       final results = await dbService.getSignupsByEvent('sched1', ts1);
       expect(results.length, equals(1));
       expect(results.first.memberId, equals('m1'));
+      expect(results.first.ownerUserId, equals('@driver:matrix.org'));
       expect(results.first.circleRoomId, equals('!circle_1:matrix.org'));
+
+      final ts2Results = await dbService.getSignupsByEvent('sched1', ts2);
+      expect(ts2Results.single.ownerUserId, isEmpty);
     });
 
     test('AttendanceRecord and Announcement round-trip with circleRoomId', () async {

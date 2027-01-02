@@ -268,6 +268,68 @@ void main() {
       expect(find.textContaining('home address is not set'), findsOneWidget);
     });
 
+    testWidgets('does not borrow another family row when driver family is unresolved', (tester) async {
+      final env = await _buildEnv(includeRiders: true);
+      await env.db.deleteFamilyMember('driver_mem');
+
+      await tester.pumpWidget(env.wrap());
+      await _pumpScreen(tester);
+
+      expect(find.textContaining('home address is not set'), findsOneWidget);
+    });
+
+    testWidgets('Start Drive invites external rider ownerUserId when memberId is non-MXID', (tester) async {
+      final env = await _buildEnv(includeRiders: false);
+      env.gateway.addUserDevice(
+        '@otherparent:matrix.org',
+        'OP_DEV',
+        verified: true,
+      );
+      await env.db.insertSignup(
+        Signup(
+          id: 'signup_ext_rider',
+          scheduleId: 'sched_test',
+          circleRoomId: env.circleRoomId,
+          eventTimestamp: 1700000000000,
+          memberId: 'member_456',
+          ownerUserId: '@otherparent:matrix.org',
+          role: 'rider',
+          status: 'claimed',
+          claimedByDriverId: 'driver_mem',
+        ),
+      );
+      await env.db.upsertConsentedPii(
+        ConsentedPiiRecord(
+          familyRoomId: '!ext_fam:matrix.org',
+          circleRoomId: env.circleRoomId,
+          memberId: 'member_456',
+          driverUserId: '@driver:matrix.org',
+          grantedFields: const {PiiField.addressCoords},
+          addressText: '999 Oak Ave',
+          latitude: 34.0600,
+          longitude: -118.2500,
+          updatedAt: 100,
+        ),
+      );
+
+      await tester.pumpWidget(env.wrap());
+      await _pumpScreen(tester);
+
+      await tester.ensureVisible(find.text('Start Drive'));
+      await tester.tap(find.text('Start Drive'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final routeRoomId = env.streaming.activeRouteRoomId;
+      expect(routeRoomId, isNotNull);
+      expect(
+        await env.gateway.getInvitedMembers(routeRoomId!),
+        contains('@otherparent:matrix.org'),
+      );
+
+      await env.streaming.stopBackgroundLocationStreaming();
+    });
+
     testWidgets('shows pending parental consent when external rider lacks consented_pii_cache entry', (tester) async {
       final env = await _buildEnv(includeConsentForRider1: false);
       await tester.pumpWidget(env.wrap());

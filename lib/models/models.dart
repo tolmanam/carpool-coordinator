@@ -463,6 +463,7 @@ class Signup {
   final String circleRoomId;
   final int eventTimestamp;
   final String memberId;
+  final String ownerUserId;
   final String role;   // 'rider' | 'driver'
   final String status; // 'scheduled' | 'canceled' | 'requested' | 'claimed'
   final int seatCapacity;
@@ -479,6 +480,7 @@ class Signup {
     this.circleRoomId = '',
     required this.eventTimestamp,
     required this.memberId,
+    this.ownerUserId = '',
     required this.role,
     required this.status,
     this.seatCapacity = 4,
@@ -496,6 +498,7 @@ class Signup {
         'circle_room_id': circleRoomId,
         'event_timestamp': eventTimestamp,
         'member_id': memberId,
+        'owner_user_id': ownerUserId,
         'role': role,
         'status': status,
         'seat_capacity': seatCapacity,
@@ -513,6 +516,7 @@ class Signup {
         circleRoomId: map['circle_room_id'] as String? ?? '',
         eventTimestamp: map['event_timestamp'] as int,
         memberId: map['member_id'] as String,
+        ownerUserId: map['owner_user_id'] as String? ?? '',
         role: map['role'] as String,
         status: map['status'] as String,
         seatCapacity: map['seat_capacity'] as int? ?? 4,

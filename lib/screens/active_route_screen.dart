@@ -125,12 +125,6 @@ class _ActiveRouteScreenState extends State<ActiveRouteScreen> {
           driverFamily = await dbService.getFamily(driverMember.familyRoomId);
         }
       }
-      if (driverFamily == null) {
-        final allFamilies = await dbService.getAllFamilies();
-        if (allFamilies.isNotEmpty) {
-          driverFamily = allFamilies.first;
-        }
-      }
       final driverFamilyRoomId = driverFamily?.familyRoomId;
 
       // 6. Resolve each rider's pickup location strictly from own Family Room
@@ -526,10 +520,14 @@ class _ActiveRouteScreenState extends State<ActiveRouteScreen> {
     final parentIds = <String>{};
     for (final signup in _riderSignups) {
       final member = _memberById[signup.memberId];
-      if (_isOwnFamilyMember(member)) continue;
-      final candidate = (member?.memberMatrixId.isNotEmpty == true)
-          ? member!.memberMatrixId
-          : (signup.memberId.startsWith('@') ? signup.memberId : '');
+      final isOwnRider = _isOwnFamilyMember(member) ||
+          (signup.ownerUserId.isNotEmpty && signup.ownerUserId == selfUserId);
+      if (isOwnRider) continue;
+      final candidate = signup.ownerUserId.isNotEmpty
+          ? signup.ownerUserId
+          : (member?.memberMatrixId.isNotEmpty == true
+              ? member!.memberMatrixId
+              : (signup.memberId.startsWith('@') ? signup.memberId : ''));
       if (candidate.isNotEmpty && candidate != selfUserId) {
         parentIds.add(candidate);
       }

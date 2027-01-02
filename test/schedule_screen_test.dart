@@ -167,7 +167,8 @@ Future<_TestEnv> _seedEnv({
         scheduleId: org.orgId,
         circleRoomId: circle.matrixRoomId,
         eventTimestamp: eventTs,
-        memberId: '@driver:matrix.org',
+        memberId: 'member_123',
+        ownerUserId: '@driver:matrix.org',
         role: 'driver',
         status: 'scheduled',
         seatCapacity: 4,
@@ -253,11 +254,13 @@ void main() {
       );
       expect(find.text('Manage Consent'), findsOneWidget);
 
-      // Shortcut opens the Per-Child PII Consent sheet
+      // Shortcut opens the Per-Child PII Consent sheet targeting the real MXID
       await tester.tap(find.text('Manage Consent'));
       await tester.pumpAndSettle();
       expect(find.textContaining('Per-Child PII Consent'), findsOneWidget);
       expect(find.textContaining('E2EE Disclosure:'), findsOneWidget);
+      expect(find.text('@driver:matrix.org'), findsOneWidget);
+      expect(find.text('member_123'), findsNothing);
       await tester.tap(find.byIcon(Icons.close));
       await tester.pumpAndSettle();
 
